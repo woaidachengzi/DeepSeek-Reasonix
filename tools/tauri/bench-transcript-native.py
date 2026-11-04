@@ -46,9 +46,14 @@ def main():
     parser.add_argument('--frontend-dist', type=Path, default=ROOT / 'desktop/frontend/dist')
     parser.add_argument('--probe-script', type=Path, default=SOURCES[2])
     parser.add_argument('--fixture', choices=('windowed', 'markdown'))
+    parser.add_argument('--native-resize', action='store_true', help='exercise the own-window WKWebView reflow probe')
     args = parser.parse_args()
     if sys.platform != 'darwin' or args.rounds < 1:
         parser.error('macOS and positive rounds required')
+    if args.native_resize:
+        if args.fixture or args.probe_script != SOURCES[2]:
+            parser.error('--native-resize selects its own probe and fixture')
+        args.probe_script = Path(__file__).with_name('bench-transcript-resize.js')
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False, mode=0o700)
     dist = args.frontend_dist.resolve()
@@ -83,8 +88,11 @@ def main():
             result = output / f'round-{index}.json'
             log = output / f'round-{index}.log'
             try:
+                app_args = [str(probe_sources[2]), str(result), url]
+                if args.native_resize:
+                    app_args.append('--native-resize')
                 process = subprocess.Popen(['open', '-n', '-W', str(app), '--stdout', str(log), '--stderr', str(log),
-                    '--args', str(probe_sources[2]), str(result), url], env=env)
+                    '--args', *app_args], env=env)
                 try:
                     deadline = time.monotonic() + 10
                     while not Path(str(result) + '.pid').exists() and process.poll() is None and time.monotonic() < deadline:
@@ -117,7 +125,7 @@ def main():
     report = dict(samples=samples, source_sha256=hashes, asset_sha256=assets,
                   commit=subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
                   status=subprocess.check_output(['git', 'status', '--short'], cwd=ROOT, text=True).strip(),
-                  scope=('Native WKWebView. ' + samples[0].get('scope', '') if args.fixture else 'Native WKWebView shared production Transcript through browser mock adapter. Nine product question-navigation transactions per fresh nonpersistent WebView; DOM mouse events, not native input. rAF cadence includes probe/layout/scheduling, not paint/FPS. No Tauri shell IPC or model calls.'),
+                  scope=('Native WKWebView. ' + samples[0].get('scope', '') if args.fixture or args.native_resize else 'Native WKWebView shared production Transcript through browser mock adapter. Nine product question-navigation transactions per fresh nonpersistent WebView; DOM mouse events, not native input. rAF cadence includes probe/layout/scheduling, not paint/FPS. No Tauri shell IPC or model calls.'),
                   swift=subprocess.check_output(['swiftc', '--version'], env=env, text=True).strip())
     (output / 'measurement.json').write_text(json.dumps(report, indent=2) + '\n')
     print(json.dumps([dict(frames=s['frameCount'], blank=s.get('blankFrames', s.get('emptyFrames')), maxMounted=s['maxMounted'],

@@ -1,6 +1,6 @@
 //! Bounded local SSE framing and the global replay-cursor admission boundary.
 use super::{http_response::MAX_BRIDGE_RESPONSE_BODY_BYTES, BridgeEvent, PROTOCOL_VERSION};
-use std::io::BufRead;
+use std::io::{BufRead, ErrorKind};
 
 // Match normal bridge JSON bodies, allowing the single-line SSE prefix/CRLF.
 const MAX_EVENT_LINE_BYTES: usize = MAX_BRIDGE_RESPONSE_BODY_BYTES + 8;
@@ -19,6 +19,7 @@ pub(super) enum EventStreamError {
 
 #[derive(Debug, PartialEq, Eq)]
 enum LineError {
+    Idle,
     Unavailable,
     Limit,
     Cancelled,
@@ -46,7 +47,16 @@ fn line_cancellable(
         if cancelled() {
             return Err(LineError::Cancelled);
         }
-        let bytes = available.map_err(|_| LineError::Unavailable)?;
+        let bytes = match available {
+            Ok(bytes) => bytes,
+            Err(error)
+                if result.is_empty()
+                    && matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
+            {
+                return Err(LineError::Idle);
+            }
+            Err(_) => return Err(LineError::Unavailable),
+        };
         if bytes.is_empty() {
             return if result.is_empty() {
                 Ok(false)
@@ -232,6 +242,11 @@ impl EventCursor {
             Ok(true) => {}
             Err(LineError::Limit) => return self.resync().if_active(cancelled),
             Err(LineError::Cancelled) => return EventRead::Stopped,
+            // The socket timeout also lets us poll cancellation. A quiet,
+            // already-open stream does not need a new subscription. A
+            // timeout after consuming part of a line still reconnects from
+            // the last admitted sequence, rather than dropping that prefix.
+            Err(LineError::Idle) => return EventRead::Ignored.if_active(cancelled),
             Ok(false) | Err(LineError::Unavailable) => {
                 return EventRead::Reconnect.if_active(cancelled)
             }

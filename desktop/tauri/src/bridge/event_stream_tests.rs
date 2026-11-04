@@ -244,6 +244,147 @@ fn production_connection_uses_close_delimited_sse_and_reconnect_cursor() {
     server.join().unwrap();
 }
 
+#[test]
+fn production_idle_poll_keeps_one_socket_and_delivers_the_next_frame() {
+    use std::{
+        io::Write,
+        net::{TcpListener, TcpStream},
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    fn accept_subscription(listener: &TcpListener, after: u64) -> TcpStream {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        assert_eq!(
+            line(&mut reader, MAX_HEADER_LINE_BYTES).unwrap().unwrap(),
+            format!("GET /v1/events?afterSequence={after} HTTP/1.0\r\n").as_bytes()
+        );
+        let mut authorized = false;
+        loop {
+            let header = line(&mut reader, MAX_HEADER_LINE_BYTES).unwrap().unwrap();
+            if header == b"\r\n" {
+                break;
+            }
+            authorized |= header == b"Authorization: Bearer fixture-only\r\n";
+        }
+        assert!(authorized);
+        let mut stream = reader.into_inner();
+        stream
+            .write_all(b"HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+            .unwrap();
+        stream
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let server = thread::spawn(move || {
+        let mut stream = accept_subscription(&listener, 0);
+        // Keep the socket open with no event or heartbeat until the client
+        // experiences one real read timeout, then make a frame available.
+        let reconnect = ready_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let mut connections = 1;
+        if reconnect {
+            drop(stream);
+            stream = accept_subscription(&listener, 0);
+            connections += 1;
+        }
+        stream.write_all(&frame(1, "text")).unwrap();
+        connections
+    });
+
+    let mut reader = super::super::open_event_stream(address, "fixture-only", 0).unwrap();
+    let mut cursor = EventCursor::new(0);
+    let idle_started = Instant::now();
+    let reconnect = match cursor.next(&mut reader) {
+        EventRead::Reconnect => true,
+        EventRead::Ignored => false,
+        _ => panic!("idle socket unexpectedly delivered or resynced an event"),
+    };
+    let idle_elapsed = idle_started.elapsed();
+    assert_eq!(cursor.after_sequence(), 0);
+    let frame_available = Instant::now();
+    ready_tx.send(reconnect).unwrap();
+    if reconnect {
+        // Mirror the production retry interval when running the old parser
+        // against this regression, so the observation includes replay delay.
+        drop(reader);
+        thread::sleep(Duration::from_millis(100));
+        reader = super::super::open_event_stream(address, "fixture-only", 0).unwrap();
+    }
+    let next = delivered(cursor.next(&mut reader));
+    let delivery_elapsed = frame_available.elapsed();
+    let connections = server.join().unwrap();
+    eprintln!(
+        "SSE idle={idle_elapsed:?} connections={connections} frame_available_to_admission={delivery_elapsed:?}"
+    );
+    assert_eq!(next.sequence, 1);
+    assert_eq!(connections, 1, "idle socket was reconnected");
+}
+
+struct ReadThenError<'a> {
+    prefix: Cursor<&'a [u8]>,
+    error: ErrorKind,
+}
+
+impl std::io::Read for ReadThenError<'_> {
+    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+        let available = self.fill_buf()?;
+        let count = available.len().min(output.len());
+        output[..count].copy_from_slice(&available[..count]);
+        self.consume(count);
+        Ok(count)
+    }
+}
+
+impl BufRead for ReadThenError<'_> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        let bytes = self.prefix.fill_buf()?;
+        if bytes.is_empty() {
+            return Err(self.error.into());
+        }
+        Ok(bytes)
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.prefix.consume(amount);
+    }
+}
+
+#[test]
+fn only_read_timeouts_at_open_stream_line_boundaries_are_idle() {
+    for error in [ErrorKind::TimedOut, ErrorKind::WouldBlock] {
+        let reader = |prefix| ReadThenError {
+            prefix: Cursor::new(prefix),
+            error,
+        };
+        let mut cursor = EventCursor::new(7);
+        assert!(matches!(cursor.next(&mut reader(b"")), EventRead::Ignored));
+        assert_eq!(cursor.after_sequence(), 7);
+        assert!(matches!(
+            cursor.next(&mut reader(b"data: {\"sequence\":8")),
+            EventRead::Reconnect
+        ));
+        assert_eq!(cursor.after_sequence(), 7);
+        assert_eq!(
+            read_headers(&mut reader(b"HTTP/1.0 200 OK\r\n")),
+            Err(EventStreamError::Unavailable)
+        );
+    }
+    assert!(matches!(
+        EventCursor::new(7).next(&mut ReadThenError {
+            prefix: Cursor::new(b""),
+            error: ErrorKind::ConnectionReset,
+        }),
+        EventRead::Reconnect
+    ));
+}
+
 // Drip indefinitely without a newline, cancelling from inside fill_buf. The
 // guard makes a missing cancellation check fail promptly, without real sleeps.
 struct CancellingDrip<'a> {

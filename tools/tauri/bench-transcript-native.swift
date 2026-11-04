@@ -3,7 +3,7 @@ import AppKit
 import WebKit
 import Foundation
 
-final class Host: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+final class Host: NSObject, WKNavigationDelegate, WKScriptMessageHandler, WKScriptMessageHandlerWithReply {
     var window: NSWindow!
     var view: WKWebView!
     let script: String
@@ -26,6 +26,17 @@ final class Host: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         guard let text = message.body as? String, let data = text.data(using: .utf8), let result = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
         finish(text, passed: result["passed"] as? Bool == true)
     }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage,
+                               replyHandler: @escaping (Any?, String?) -> Void) {
+        guard message.name == "resizeFixture", message.webView === view, message.frameInfo.isMainFrame,
+              message.frameInfo.request.url?.host == "127.0.0.1", window.isKeyWindow, window.isVisible,
+              let width = message.body as? Int, width == 860 || width == 1200 else {
+            replyHandler(nil, "invalid or unfocused resize fixture"); return
+        }
+        let start = ProcessInfo.processInfo.systemUptime
+        window.setContentSize(NSSize(width: CGFloat(width), height: 800))
+        replyHandler(["hostSetSizeMs": (ProcessInfo.processInfo.systemUptime - start) * 1_000], nil)
+    }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         webView.evaluateJavaScript(script + "\n'probe-started'") { _, error in
             if let error { self.finish("{\"passed\":false,\"error\":\"injection failed\"}", passed:false); print(error) }
@@ -33,8 +44,9 @@ final class Host: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     }
 }
 let arguments=CommandLine.arguments
-guard arguments.count == 4, let url = URL(string: arguments[3]), url.scheme == "http", url.host == "127.0.0.1" else {
-    fputs("usage: native-transcript-probe SCRIPT OUTPUT LOOPBACK_URL\n", stderr); exit(2)
+let resizeEnabled = arguments.count == 5 && arguments[4] == "--native-resize"
+guard (arguments.count == 4 || resizeEnabled), let url = URL(string: arguments[3]), url.scheme == "http", url.host == "127.0.0.1" else {
+    fputs("usage: native-transcript-probe SCRIPT OUTPUT LOOPBACK_URL [--native-resize]\n", stderr); exit(2)
 }
 try String(ProcessInfo.processInfo.processIdentifier).write(toFile: arguments[2] + ".pid", atomically:true, encoding:.utf8)
 let app=NSApplication.shared
@@ -44,6 +56,9 @@ let host=Host(script:try String(contentsOfFile:arguments[1],encoding:.utf8),outp
 let config=WKWebViewConfiguration()
 config.websiteDataStore = .nonPersistent()
 config.userContentController.add(host,name:"result")
+if resizeEnabled {
+    config.userContentController.addScriptMessageHandler(host, contentWorld: .page, name: "resizeFixture")
+}
 config.userContentController.addUserScript(WKUserScript(source:"window.__qaRaf=0;function qaFrame(){window.__qaRaf++;requestAnimationFrame(qaFrame)};requestAnimationFrame(qaFrame);window.__qaConsole=[];for(const level of ['warn','error']){const old=console[level].bind(console);console[level]=(...args)=>{if(window.__qaConsole.length<50)window.__qaConsole.push({level,text:args.map(String).join(' ')});old(...args)}};window.__qaErrors=[];window.addEventListener('error',e=>window.__qaErrors.push(e.message));window.addEventListener('unhandledrejection',e=>window.__qaErrors.push(String(e.reason)));",injectionTime:.atDocumentStart,forMainFrameOnly:true))
 host.view=WKWebView(frame:NSRect(x:0,y:0,width:1200,height:800),configuration:config)
 host.view.navigationDelegate=host

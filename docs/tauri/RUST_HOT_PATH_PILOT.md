@@ -923,6 +923,23 @@ GOMAXPROCS=4 go test ./internal/historycatalog -run '^$' \
   -bench '^BenchmarkAppendDisplayTail$' -benchmem -benchtime=30x -count=1
 ```
 
+A separate first-search benchmark opens an empty on-disk catalog, indexes a
+persisted transcript of 10,002 messages (including 2,500 tool results), then
+verifies the count, order and digests of the first complete search. Five
+alternating samples per build on Apple M4 compared `ab07af612` with
+`765b1d878`. Median cumulative allocation fell from 287.5 to 241.4 MB and
+allocation count from 2.41 to 0.92 million. Wall time was 575.9 → 547.5 ms
+with overlapping samples, so this does not establish a startup speedup.
+On the candidate, opening and the first query took about 2.18 and 0.25 ms
+respectively; the initial scan took about 545 ms. The scan profile attributes
+about 36% of CPU samples and 71% of allocated bytes to session loading. This
+starts with an empty catalog, with no attempt to evict the OS file cache.
+
+```sh
+GOMAXPROCS=4 go test ./internal/historycatalog -run '^$' \
+  -bench '^BenchmarkColdCatalogFirstSearch$' -benchmem -benchtime=2x -count=5
+```
+
 The model-visible projection already supplies its own message slice. Context
 preparation now passes that slice through instead of copying every message
 slot again. Nested values are still read-only. The snapshot regression mutates
@@ -957,6 +974,23 @@ Long Tasks entries across all five runs were 12 → 14. These figures include
 fixture setup and probe work. The Chrome reduction in script and layout cost
 does not establish that long frames fell or that WKWebView paint got faster.
 
+The native reflow probe also asks an AppKit host to resize its own WKWebView
+window between 860 and 1,200 points, with a fixed height of 800. Five
+alternating rounds using independently rebuilt assets from `0292dcb79` and
+`765b1d878` each measured 30 resizes of the 1,000-turn fixture. The median
+request-to-stable time was 83 → 83 ms and median resize-event-to-stable time
+was 38.5 → 39.0 ms. Both builds kept the reading anchor at 0 px drift, had
+no blank sampled viewports and mounted at most 40 blocks. Stability requires
+four equal geometry samples; the numbers include that sampling floor and do
+not isolate layout time or paint. This showed no clear reflow speedup.
+
+```sh
+python3 tools/tauri/bench-transcript-comparison.py --native-resize \
+  --baseline-dist /path/to/baseline/dist --baseline-commit 0292dcb79 \
+  --candidate-dist /path/to/candidate/dist --candidate-commit 765b1d878 \
+  --rounds 5 --output /tmp/reasonix-native-reflow
+```
+
 For local macOS wheel validation, serve a built frontend on loopback and run
 the native fixture in manual mode from `desktop/`. When the window displays
 the ready title, scroll down inside the transcript. It waits up to 45 seconds
@@ -972,9 +1006,9 @@ REASONIX_NATIVE_SMOKE_MANUAL_WHEEL=1 go run -tags reasonix_transcript_smoke \
 ```
 
 The isolated app-bundle runs rendered 1,960 rows with at most 40 mounted
-blocks. In the second run, the native automation connection timed out. Neither
-run received trusted wheel input, and the offset stayed at 24 px. These were
-failed acceptance runs, not scroll benchmarks.
+blocks. The latest manual window reported focus, full coverage and 2,699
+sampled frames, but received zero trusted wheel events and the offset stayed
+at 24 px. This is a failed input acceptance, not a scroll benchmark.
 
 ## Follow-up: Go SSE framing and native event delivery
 
@@ -1019,12 +1053,23 @@ python3 tools/tauri/bench-event-delivery.py --output /tmp/reasonix-event-listene
   --workload burst --phase single --phase early --main-thread-marker both --rounds 3
 ```
 
+The Rust reader keeps an open SSE connection when the socket read times out
+between complete lines. In a real loopback test, the Go-style stream goes
+quiet for one second and the fixture releases the next frame at the timeout
+boundary. The old reader reopened the connection and admitted that frame
+about 105.5 ms later. The fixed reader used the same connection and admitted
+it in about 0.25 ms. Partial-line timeouts still close the stream so a replay
+can resume from the last complete cursor; HTTP header errors, EOF, and
+cancellation keep their existing handling. This test targets the old
+reconnection window and does not measure typical event or renderer latency.
+
 ## Follow-up: model waiting and Cua permissions
 
 The [model timing trace](MODEL_REQUEST_TIMING.md) attributes local request
 preparation, HTTP transport, retry waits, and first meaningful output across
-three adapters. Local HTTP fixtures cover the stages; there are no live model
-samples from this round.
+three adapters. It separates decode from the agent's first publication.
+The actual CLI and Preview bridge verified both boundaries against loopback
+fixtures. These checks exclude WebView paint and live provider latency.
 
 The separate Cua QA app has an opt-in observe-to-click latency mode for its
 own window. The packaged preflight detected missing accessibility, screen
