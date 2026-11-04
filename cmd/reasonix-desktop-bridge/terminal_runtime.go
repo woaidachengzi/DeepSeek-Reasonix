@@ -12,6 +12,20 @@ import (
 
 var _ desktopbridge.RuntimeTerminalProvider = (*controllerRuntime)(nil)
 
+type terminalManager interface {
+	Workspace() (desktopbridge.TerminalWorkspaceView, error)
+	Create(context.Context, string, string) (desktopbridge.TerminalSessionView, error)
+	Write(string, []byte) error
+	Resize(string, int, int) error
+	Rename(string, string) error
+	CloseTerminal(string) error
+	Output(string) (desktopbridge.TerminalOutputView, error)
+	Close() error
+	MatchesOwner(string, string, *desktopbridge.EventStream) bool
+}
+
+type terminalManagerFactory func(string, string, *desktopbridge.EventStream) (terminalManager, error)
+
 // The ordinary Go backend remains the default. An explicit Rust pilot can
 // only execute the worker shipped alongside this bridge, never a renderer-
 // supplied executable or a program resolved through PATH.
@@ -19,26 +33,48 @@ func configuredTerminalStarter() desktopterminal.ProcessStarter {
 	if os.Getenv("REASONIX_DESKTOP_TERMINAL_BACKEND") != "rust" {
 		return nil
 	}
-	bridge, err := os.Executable()
-	if err != nil || !filepath.IsAbs(bridge) {
-		return func(terminalprocess.Spec) (terminalprocess.Process, error) {
+	worker := bundledTerminalWorker()
+	return func(spec terminalprocess.Spec) (terminalprocess.Process, error) {
+		if worker == "" {
 			return nil, desktopbridge.ErrTerminalUnavailable
 		}
-	}
-	worker := filepath.Join(filepath.Dir(bridge), "reasonix-terminal-runtime")
-	return func(spec terminalprocess.Spec) (terminalprocess.Process, error) {
 		return terminalprocess.StartRustWorker(spec, worker)
 	}
 }
 
+func configuredRustTerminalManager() terminalManagerFactory {
+	if os.Getenv("REASONIX_DESKTOP_TERMINAL_BACKEND") != "rust-manager" {
+		return nil
+	}
+	worker := bundledTerminalWorker()
+	return func(root, sessionID string, events *desktopbridge.EventStream) (terminalManager, error) {
+		return newRustTerminalManager(root, sessionID, events, worker)
+	}
+}
+
+func bundledTerminalWorker() string {
+	bridge, err := os.Executable()
+	if err != nil || !filepath.IsAbs(bridge) {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(bridge), "reasonix-terminal-runtime")
+}
+
 // Caller holds terminalMu through each bounded operation. A retained manager
 // can never be reached by a delayed old-controller action after transfer.
-func (r *controllerRuntime) terminalOwnerLocked() (*desktopterminal.Manager, error) {
+func (r *controllerRuntime) terminalOwnerLocked() (terminalManager, error) {
 	if r.terminalsClosed || r.deleted.Load() || r.deleting.Load() || r.controller == nil {
 		return nil, desktopbridge.ErrTerminalUnavailable
 	}
 	if r.terminals == nil {
-		manager, err := desktopterminal.NewWithProcessStarter(r.controller.WorkspaceRoot(), r.sessionID, r.terminalEvents, r.startTerminal)
+		root := r.controller.WorkspaceRoot()
+		var manager terminalManager
+		var err error
+		if r.newTerminalManager != nil {
+			manager, err = r.newTerminalManager(root, r.sessionID, r.terminalEvents)
+		} else {
+			manager, err = desktopterminal.NewWithProcessStarter(root, r.sessionID, r.terminalEvents, r.startTerminal)
+		}
 		if err != nil {
 			return nil, err
 		}

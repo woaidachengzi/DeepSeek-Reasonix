@@ -103,6 +103,8 @@ class NativeTerminalGates(unittest.TestCase):
         pilot = {**expected, "REASONIX_DESKTOP_TERMINAL_BACKEND": "rust"}
         self.assertEqual(launcher.owned_terminal_shell_environment("ui-integrated-terminal", root, pilot), pilot)
         self.assertEqual(launcher.owned_terminal_shell_environment("ui-image-paste", root, pilot), {})
+        manager_pilot = {**expected, "REASONIX_DESKTOP_TERMINAL_BACKEND": "rust-manager"}
+        self.assertEqual(launcher.owned_terminal_shell_environment("ui-integrated-terminal", root, manager_pilot), manager_pilot)
         with self.assertRaises(ValueError):
             launcher.owned_terminal_shell_environment("ui-integrated-terminal", root,
                                                       {**pilot, "REASONIX_DESKTOP_TERMINAL_BACKEND": "other"})

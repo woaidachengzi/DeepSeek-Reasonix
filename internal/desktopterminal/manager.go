@@ -19,7 +19,6 @@ import (
 	"unicode/utf8"
 
 	"reasonix/internal/desktopbridge"
-	"reasonix/internal/secrets"
 	"reasonix/internal/terminalprocess"
 )
 
@@ -69,21 +68,20 @@ func New(root, sessionID string, events *desktopbridge.EventStream) (*Manager, e
 }
 
 func NewWithProcessStarter(root, sessionID string, events *desktopbridge.EventStream, start ProcessStarter) (*Manager, error) {
-	root, err := canonicalDir(root)
+	policy, err := NewLaunchPolicy(root)
 	if err != nil || strings.TrimSpace(sessionID) == "" {
 		return nil, desktopbridge.ErrTerminalUnavailable
 	}
 	if start == nil {
 		start = terminalprocess.Start
 	}
-	return &Manager{root: root, sessionID: sessionID, events: events, terminals: make(map[string]*terminal), start: start}, nil
+	return &Manager{root: policy.root, sessionID: sessionID, events: events, terminals: make(map[string]*terminal), start: start}, nil
 }
 
 // MatchesOwner checks actual backend identity before same-session transfer.
 // Manager identity is immutable; renderer input cannot rebind roots or events.
 func (m *Manager) MatchesOwner(root, sessionID string, events *desktopbridge.EventStream) bool {
-	actual, err := canonicalDir(root)
-	return err == nil && actual == m.root && sessionID == m.sessionID && events == m.events
+	return (LaunchPolicy{root: m.root}).MatchesRoot(root) && sessionID == m.sessionID && events == m.events
 }
 
 func canonicalDir(path string) (string, error) {
@@ -101,7 +99,7 @@ func canonicalDir(path string) (string, error) {
 	return filepath.Clean(actual), nil
 }
 
-func (m *Manager) directory(path string) (string, error) {
+func (p LaunchPolicy) directory(path string) (string, error) {
 	path = strings.TrimSpace(path)
 	if path == "" {
 		path = "."
@@ -113,8 +111,8 @@ func (m *Manager) directory(path string) (string, error) {
 	if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
 		return "", desktopbridge.ErrTerminalInput
 	}
-	root, err := canonicalDir(m.root)
-	if err != nil || root != m.root {
+	root, err := canonicalDir(p.root)
+	if err != nil || root != p.root {
 		return "", desktopbridge.ErrTerminalUnavailable
 	}
 	target, err := filepath.EvalSymlinks(filepath.Join(root, clean))
@@ -168,11 +166,7 @@ func (m *Manager) Create(ctx context.Context, path, shellID string) (desktopbrid
 	if err := ctx.Err(); err != nil {
 		return desktopbridge.TerminalSessionView{}, err
 	}
-	dir, err := m.directory(path)
-	if err != nil {
-		return desktopbridge.TerminalSessionView{}, err
-	}
-	command, err := resolveShell(shellID)
+	spec, label, err := (LaunchPolicy{root: m.root}).Prepare(path, shellID)
 	if err != nil {
 		return desktopbridge.TerminalSessionView{}, err
 	}
@@ -188,13 +182,12 @@ func (m *Manager) Create(ctx context.Context, path, shellID string) (desktopbrid
 	if closed || ctx.Err() != nil {
 		return desktopbridge.TerminalSessionView{}, desktopbridge.ErrTerminalUnavailable
 	}
-	process, err := m.start(terminalprocess.Spec{Path: command.path, Args: command.args, Dir: dir,
-		Env: terminalEnvironment(secrets.ProcessEnv()), Columns: 80, Rows: 24})
+	process, err := m.start(spec)
 	if err != nil {
 		return desktopbridge.TerminalSessionView{}, desktopbridge.ErrTerminalUnavailable
 	}
-	t := &terminal{view: desktopbridge.TerminalSessionView{ID: hex.EncodeToString(random[:]), Title: command.label,
-		Shell: command.label, Cwd: dir, CreatedAt: time.Now().UnixMilli(), Running: true}, process: process,
+	t := &terminal{view: desktopbridge.TerminalSessionView{ID: hex.EncodeToString(random[:]), Title: label,
+		Shell: label, Cwd: spec.Dir, CreatedAt: time.Now().UnixMilli(), Running: true}, process: process,
 		input: make(chan []byte, inputQueue), stop: make(chan struct{}), readDone: make(chan struct{}),
 		done: make(chan struct{}), closeDone: make(chan struct{})}
 	m.mu.Lock()
@@ -272,14 +265,9 @@ func (m *Manager) Resize(id string, columns, rows int) error {
 }
 
 func (m *Manager) Rename(id, title string) error {
-	title = strings.TrimSpace(title)
-	if title == "" || !utf8.ValidString(title) || len([]rune(title)) > 80 || strings.ContainsAny(title, "\x00\r\n") {
-		return desktopbridge.ErrTerminalInput
-	}
-	for _, r := range title {
-		if unicode.IsControl(r) {
-			return desktopbridge.ErrTerminalInput
-		}
+	title, err := NormalizeTitle(title)
+	if err != nil {
+		return err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -288,6 +276,20 @@ func (m *Manager) Rename(id, title string) error {
 		t.view.Title = title
 	}
 	return err
+}
+
+// NormalizeTitle applies the shared presentation policy before a rename.
+func NormalizeTitle(title string) (string, error) {
+	title = strings.TrimSpace(title)
+	if title == "" || !utf8.ValidString(title) || len([]rune(title)) > 80 {
+		return "", desktopbridge.ErrTerminalInput
+	}
+	for _, r := range title {
+		if unicode.IsControl(r) {
+			return "", desktopbridge.ErrTerminalInput
+		}
+	}
+	return title, nil
 }
 
 func (m *Manager) Output(id string) (desktopbridge.TerminalOutputView, error) {

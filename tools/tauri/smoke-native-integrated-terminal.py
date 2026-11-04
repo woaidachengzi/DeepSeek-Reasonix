@@ -46,9 +46,9 @@ def require_saved_geometry(actual, requested):
 
 def smoke(app_path, template_path, profile, allow_primary_display=False, backend="go"):
     app = Path(app_path).resolve()
-    if backend not in ("go", "rust"):
+    if backend not in ("go", "rust", "rust-manager"):
         raise ValueError("unknown terminal backend")
-    if backend == "rust" and not (app / "Contents/MacOS/reasonix-terminal-runtime").is_file():
+    if backend != "go" and not (app / "Contents/MacOS/reasonix-terminal-runtime").is_file():
         raise ValueError("Rust terminal smoke requires the packaged PTY worker")
     identifier = plistlib.loads((app / "Contents/Info.plist").read_bytes())["CFBundleIdentifier"]
     if windows.package.matching_package_is_running(identifier):
@@ -78,8 +78,8 @@ def smoke(app_path, template_path, profile, allow_primary_display=False, backend
         # Prevent reading any user shell startup file even with the backend's
         # existing login-shell contract. These env values are test-owned only.
         scoped = {**environment, "SHELL": "/bin/sh", "ENV": "/dev/null", "BASH_ENV": "/dev/null", "ZDOTDIR": str(root / "home")}
-        if backend == "rust":
-            scoped["REASONIX_DESKTOP_TERMINAL_BACKEND"] = "rust"
+        if backend != "go":
+            scoped["REASONIX_DESKTOP_TERMINAL_BACKEND"] = backend
         if windows.package.matching_package_is_running(identifier):
             raise RuntimeError("Preview started before terminal launch; user app untouched")
         try:
@@ -103,7 +103,7 @@ if __name__ == "__main__":
     parser.add_argument("app")
     parser.add_argument("--window-state-template", required=True)
     parser.add_argument("--profile", choices=("managed", "explicit", "both"), default="both")
-    parser.add_argument("--backend", choices=("go", "rust"), default="go")
+    parser.add_argument("--backend", choices=("go", "rust", "rust-manager"), default="go")
     parser.add_argument("--allow-primary-display", action="store_true", help="explicitly allow the fresh owned test window on the primary display; exact geometry checks remain required")
     args = parser.parse_args()
     if sys.platform != "darwin":

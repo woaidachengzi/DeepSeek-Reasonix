@@ -70,3 +70,28 @@ has a separate bundle identity. Run the native integrated terminal smoke with
 until shutdown, fault handling, and real Linux PTY and Windows ConPTY runs
 have their own results. Removing the terminal HTTP/SSE route belongs to the
 next phase, once Rust owns the terminal lifecycle and its output recovery.
+
+## Rust session manager
+
+The macOS pilot also accepts `REASONIX_DESKTOP_TERMINAL_BACKEND=rust-manager`.
+The Go bridge retains an exclusive controller lease for each session manager.
+The same Rust manager and shell survive a verified controller replacement.
+Go still resolves the shell, canonical working directory, and sanitized
+environment before sending a launch request. The Rust manager owns terminal
+identity and ordering, input backpressure, output byte offsets, the 128 KiB
+snapshot, and process cleanup. An uncertain request closes the private
+manager connection and is never replayed through another backend.
+
+The three backends share the existing desktop command and event contract.
+The new manager sends typed terminal events through a bounded private pipe
+and the Go bridge republishes them on the current SSE stream. Removing that
+forwarding will require a private Rust-to-host event channel and a way for Go
+to revoke session ownership before a stale request can run. The Go default
+remains in place during that work.
+
+Run the same host test with `REASONIX_TERMINAL_TEST_BACKEND=rust-manager`
+or the native package smoke with `--backend rust-manager`. The host
+acceptance checks the process chain as well as shell behavior, so it cannot
+pass by silently using the previous PTY backend. The worker suite checks a
+256 KiB raw stream, exact byte offsets and bounded snapshot, and cleanup
+after forcefully terminating the manager process.

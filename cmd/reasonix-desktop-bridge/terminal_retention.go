@@ -4,7 +4,6 @@ import (
 	"sync"
 
 	"reasonix/internal/desktopbridge"
-	"reasonix/internal/desktopterminal"
 )
 
 var _ desktopbridge.RuntimeTerminalRetention = (*controllerRuntime)(nil)
@@ -12,7 +11,7 @@ var _ desktopbridge.RuntimeTerminalRetention = (*controllerRuntime)(nil)
 type retainedTerminals struct {
 	mu       sync.Mutex
 	source   *controllerRuntime
-	manager  *desktopterminal.Manager
+	manager  terminalManager
 	consumed bool
 	closeErr error
 }

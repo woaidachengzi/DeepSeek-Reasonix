@@ -35,9 +35,9 @@ def owned_terminal_shell_environment(phase, root, env):
         raise ValueError("integrated terminal startup environment is not runner-owned")
     key = "REASONIX_DESKTOP_TERMINAL_BACKEND"
     if key in env:
-        if env[key] != "rust":
+        if env[key] not in ("rust", "rust-manager"):
             raise ValueError("unknown integrated terminal pilot backend")
-        expected[key] = "rust"
+        expected[key] = env[key]
     return expected
 
 

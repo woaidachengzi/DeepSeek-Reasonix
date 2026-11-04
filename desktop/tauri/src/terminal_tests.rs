@@ -389,7 +389,7 @@ fn actual_bridge_pty_end_to_end() {
     let binary = std::env::var_os("REASONIX_TERMINAL_BRIDGE_TEST_BIN")
         .expect("explicit test sidecar required");
     let backend = std::env::var("REASONIX_TERMINAL_TEST_BACKEND").unwrap_or_else(|_| "go".into());
-    assert!(matches!(backend.as_str(), "go" | "rust"));
+    assert!(matches!(backend.as_str(), "go" | "rust" | "rust-manager"));
     let profile = tempfile::tempdir().unwrap();
     let home = profile.path().join("home");
     let project = profile.path().join("project");
@@ -522,14 +522,21 @@ fn actual_bridge_pty_end_to_end() {
     };
     let bridge_pid = bridge.child.id().to_string();
     let shell_parent = parent_of(&pid);
-    if backend == "rust" {
-        assert_ne!(
-            shell_parent, bridge_pid,
-            "Rust backend silently used Go PTY"
-        );
-        assert_eq!(parent_of(&shell_parent), bridge_pid);
-    } else {
-        assert_eq!(shell_parent, bridge_pid);
+    match backend.as_str() {
+        "rust-manager" => {
+            let manager_pid = parent_of(&shell_parent);
+            assert_ne!(shell_parent, bridge_pid);
+            assert_ne!(manager_pid, bridge_pid);
+            assert_eq!(parent_of(&manager_pid), bridge_pid);
+        }
+        "rust" => {
+            assert_ne!(
+                shell_parent, bridge_pid,
+                "Rust backend silently used Go PTY"
+            );
+            assert_eq!(parent_of(&shell_parent), bridge_pid);
+        }
+        _ => assert_eq!(shell_parent, bridge_pid),
     }
     // Production uses a runtime pool. Selecting another chat keeps the old
     // owned shell alive, without accepting its terminal ID under a new owner.

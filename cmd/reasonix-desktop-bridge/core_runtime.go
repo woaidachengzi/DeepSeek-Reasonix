@@ -53,10 +53,11 @@ var ErrKnownSessionDeleted = fmt.Errorf("%w: session was deleted", desktopbridge
 // opens a session. It lives with the host because the layering rule keeps
 // internal/desktopbridge free of boot and control imports.
 type controllerFactory struct {
-	base          boot.Options
-	events        *desktopbridge.EventStream
-	ownedEvents   *desktopbridge.OwnedEventStream
-	startTerminal desktopterminal.ProcessStarter
+	base               boot.Options
+	events             *desktopbridge.EventStream
+	ownedEvents        *desktopbridge.OwnedEventStream
+	startTerminal      desktopterminal.ProcessStarter
+	newTerminalManager terminalManagerFactory
 }
 
 func newControllerFactory(events *desktopbridge.EventStream) *controllerFactory {
@@ -187,7 +188,7 @@ func (f *controllerFactory) Open(ctx context.Context, request desktopbridge.Open
 		return nil, errors.Join(err, lifecycleSink.Close())
 	}
 	initializeBridgeApproval(controller, request.SessionID)
-	runtime := &controllerRuntime{controller: controller, sessionID: request.SessionID, lifecycleSink: lifecycleSink, effort: selectedBridgeEffort(opts), terminalEvents: f.events, startTerminal: f.startTerminal, liveCompactRatio: liveCompactRatio}
+	runtime := &controllerRuntime{controller: controller, sessionID: request.SessionID, lifecycleSink: lifecycleSink, effort: selectedBridgeEffort(opts), terminalEvents: f.events, startTerminal: f.startTerminal, newTerminalManager: f.newTerminalManager, liveCompactRatio: liveCompactRatio}
 	if err := persistBridgeReasoning(controller, runtime.effort); err != nil {
 		controller.Close()
 		return nil, errors.Join(err, lifecycleSink.Close())
@@ -503,11 +504,12 @@ type controllerRuntime struct {
 	oauthMu             sync.Mutex
 	oauthFlows          map[string]*mcpOAuthFlow
 	terminalMu          sync.Mutex
-	terminals           *desktopterminal.Manager
+	terminals           terminalManager
 	terminalsClosed     bool
 	terminalCreating    int
 	terminalEvents      *desktopbridge.EventStream
 	startTerminal       desktopterminal.ProcessStarter
+	newTerminalManager  terminalManagerFactory
 	replacementMu       sync.Mutex
 	replacementRollback func() error
 }
