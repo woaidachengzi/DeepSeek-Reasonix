@@ -238,7 +238,7 @@ fn input(app: &AppHandle, command: &str) -> Result<(), String> {
 
 fn set_fixture_shell(app: &AppHandle) -> Result<(), String> {
     let shell = if cfg!(target_os = "windows") {
-        "windows-powershell"
+        "cmd"
     } else {
         "sh"
     };
@@ -271,6 +271,40 @@ fn colored_marker(text: &str) -> bool {
     })
 }
 
+#[cfg(windows)]
+fn windows_shell_probe(app: &AppHandle, retained: bool) -> Result<(), String> {
+    // Keep input ASCII and bypass interactive PowerShell editing. The script
+    // emits the owning cmd PID, not the transient PowerShell process ID.
+    let command = if retained { "retained" } else { "initial" };
+    input(
+        app,
+        &format!(
+            "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\\owned-tty-probe.ps1 {command}\r"
+        ),
+    )
+}
+
+#[cfg(windows)]
+fn prepare_windows_probe(cwd: &Path) -> Result<(), String> {
+    std::fs::write(
+        cwd.join("owned-tty-probe.ps1"),
+        concat!(
+            "param([string]$stage)\r\n",
+            "$parent = (Get-CimInstance Win32_Process -Filter ('ProcessId=' + $PID)).ParentProcessId\r\n",
+            "if ((Get-Process -Id $parent).ProcessName -ne 'cmd') { exit 9 }\r\n",
+            "if ($stage -eq 'retained') { Write-Output ('retained-terminal:' + $parent); exit }\r\n",
+            "Write-Output ('owned-terminal:' + $parent)\r\n",
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\r\n",
+            "$color = [Console]::ForegroundColor\r\n",
+            "[Console]::ForegroundColor = [ConsoleColor]::DarkGreen\r\n",
+            "[Console]::WriteLine(('{0}{1}-output' -f [char]0x4e2d,[char]0x6587))\r\n",
+            "[Console]::ForegroundColor = $color\r\n",
+            "Write-Output ('owned-cwd:' + (Get-Location).ProviderPath)\r\n",
+        ),
+    )
+    .map_err(|_| "create private Windows terminal probe".into())
+}
+
 fn owned_pid(
     app: &AppHandle,
     session_id: &str,
@@ -280,30 +314,46 @@ fn owned_pid(
     // Split the marker across printf calls so driver echo cannot satisfy it.
     #[cfg(unix)]
     input(app, "if test -t 0 && test -t 1; then printf 'owned-'; printf 'terminal:%s\\n' \"$$\"; fi; printf '\\033[32m中文-output\\033[0m\\n'; pwd\r")?;
-    #[cfg(windows)]
-    input(app, concat!(
-        "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); ",
-        "if (-not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected) { [Console]::WriteLine(('owned-'+'terminal:')+$PID) }; ",
-        "$color=[Console]::ForegroundColor; [Console]::ForegroundColor=[ConsoleColor]::DarkGreen; ",
-        "[Console]::WriteLine(('{0}{1}-output' -f [char]0x4e2d,[char]0x6587)); ",
-        "[Console]::ForegroundColor=$color; [Console]::WriteLine(('owned-'+'cwd:')+(Get-Location).ProviderPath)\r",
-    ))?;
     let client = app.state::<BridgeSupervisor>().terminal_client()?;
-    let deadline = Instant::now() + Duration::from_secs(12);
-    loop {
+    let output = || -> Result<Vec<u8>, String> {
         let response = client.output(TargetRequest {
             session_id: session_id.into(),
             terminal_id: terminal_id.into(),
         })?;
-        let bytes = STANDARD
+        STANDARD
             .decode(response.output.data)
-            .map_err(|_| "decode native PTY receipt")?;
+            .map_err(|_| "decode native PTY receipt".into())
+    };
+    #[cfg(windows)]
+    {
+        input(app, "echo owned-cmd-%OS%\r")?;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let bytes = output()?;
+            let text = String::from_utf8_lossy(&bytes);
+            if text.contains("owned-cmd-Windows_NT") {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "native xterm cmd probe did not execute (output={}, inputEcho={})",
+                    !bytes.is_empty(),
+                    text.contains("owned-cmd-%OS%")
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        windows_shell_probe(app, false)?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let bytes = output()?;
         let text = String::from_utf8_lossy(&bytes);
         let tty = text
             .split("owned-terminal:")
             .nth(1)
-            .and_then(|suffix| suffix.lines().next())
-            .and_then(|line| line.trim().parse::<u32>().ok())
+            .and_then(|suffix| suffix.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|pid| pid.parse::<u32>().ok())
             .filter(|pid| *pid > 1);
         let cwd_seen = cwd_matches(&text, cwd);
         let color_seen = colored_marker(&text);
@@ -400,6 +450,8 @@ pub fn run(app: &AppHandle, directory: &Path) -> Result<(), String> {
         "terminal-workspace 中文"
     });
     std::fs::create_dir(&workspace).map_err(|_| "create private terminal workspace")?;
+    #[cfg(windows)]
+    prepare_windows_probe(&workspace)?;
     let supervisor = app.state::<BridgeSupervisor>();
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     let backend = {
@@ -540,10 +592,7 @@ pub fn run(app: &AppHandle, directory: &Path) -> Result<(), String> {
     #[cfg(unix)]
     input(app, "printf 'retained-'; printf 'terminal:%s\\n' \"$$\"\r")?;
     #[cfg(windows)]
-    input(
-        app,
-        "[Console]::WriteLine(('retained-'+'terminal:')+$PID)\r",
-    )?;
+    windows_shell_probe(app, true)?;
     check(app, &format!("document.querySelector('.xterm-rows')?.textContent.includes('retained-terminal:{switch_pid}')"), "retained shell accepted real xterm input")?;
     click(app, ".terminal-session__close")?;
     gone(switch_pid)?;
