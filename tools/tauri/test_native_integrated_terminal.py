@@ -71,6 +71,9 @@ class NativeTerminalGates(unittest.TestCase):
 
     def test_fixed_boolean_receipt_and_pid_bounds(self):
         self.assertEqual(terminal.validate_receipt(receipt()), 12345)
+        self.assertEqual(terminal.validate_receipt({**receipt(), "backend": "rust-direct"}, "rust-direct"), 12345)
+        with self.assertRaisesRegex(RuntimeError, "backend does not match"):
+            terminal.validate_receipt({**receipt(), "backend": "go"}, "rust-direct")
         for key in receipt():
             for value in (None, False, "true", 1 if key != "shutdownPID" else True):
                 changed = receipt()

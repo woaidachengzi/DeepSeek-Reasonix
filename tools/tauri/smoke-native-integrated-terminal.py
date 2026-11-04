@@ -14,22 +14,12 @@ import subprocess
 import sys
 import tempfile
 
+from terminal_smoke_receipt import validate_receipt
+
 sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location("terminal_windows", Path(__file__).with_name("smoke-native-window.py"))
 windows = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(windows)
-
-
-def validate_receipt(receipt):
-    fields = ("ok", "realWebViewIPC", "xtermInputEvent", "realTTY", "utf8AnsiPainted", "explicitCreateOnly",
-              "collapseSamePTY", "explicitContextOnly", "closePIDGone", "switchRetainedSamePTY",
-              "switchRejectedForeignTerminal", "noModelHistory")
-    if not isinstance(receipt, dict) or any(receipt.get(key) is not True for key in fields):
-        raise RuntimeError("native integrated terminal receipt incomplete")
-    pid = receipt.get("shutdownPID")
-    if type(pid) is not int or not 1 < pid < 2**31:
-        raise RuntimeError("native terminal shutdown PID invalid")
-    return pid
 
 
 def require_placement(geometry, allow_primary_display):
