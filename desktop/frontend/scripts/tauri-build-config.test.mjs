@@ -60,6 +60,8 @@ test("Rust PTY pilot is explicit and isolated on each native platform", () => {
   assert.equal(pilot.identifier, macPilot.identifier);
   assert.notEqual(pilot.identifier, base.identifier);
   assert.notEqual(pilot.productName, base.productName);
+  // The Windows installer detects running processes by executable basename.
+  assert.equal(pilot.mainBinaryName, "reasonix-tauri-pty-pilot");
   assert.deepEqual(base.bundle.externalBin, ["binaries/reasonix-desktop-bridge"]);
   assert.deepEqual(pilot.bundle.externalBin, [...base.bundle.externalBin, "binaries/reasonix-terminal-runtime"]);
   assert.deepEqual(pilot.bundle.resources, { "../terminal-runtime/target/generated-notices/": "terminal-runtime-notices/" });

@@ -1,5 +1,6 @@
 {
   "productName": "Reasonix Tauri PTY Pilot",
+  "mainBinaryName": "reasonix-tauri-pty-pilot",
   "identifier": "io.reasonix.desktop.terminal-pilot",
   "bundle": {
     "createUpdaterArtifacts": false,
