@@ -95,7 +95,7 @@ after forcefully terminating the manager process.
 
 ## Direct terminal data transport
 
-The macOS pilot accepts `REASONIX_DESKTOP_TERMINAL_BACKEND=rust-direct`.
+The pilot accepts `REASONIX_DESKTOP_TERMINAL_BACKEND=rust-direct`.
 Go still admits session access and shell creation, applies the launch policy,
 and owns the manager lifetime. It supplies shell options and issues a
 capability to the native host over the authenticated control API. The
@@ -118,3 +118,47 @@ checks a stale capability after controller replacement, preserved shell PID,
 private event delivery without an Agent sequence, and disabled legacy
 data routes. The Go default remains in place until native platform and
 performance gates have been reviewed.
+
+## Linux PTY and Windows ConPTY
+
+Build the isolated pilot on a native Linux GNU or Windows MSVC host with
+`pnpm --dir desktop/frontend tauri:build --rust-pty`. Linux uses AppImage
+so both sidecars live inside its own mount. Windows uses a separate NSIS
+product and an adjacent worker with a static CRT. Both flavors bundle
+notices generated from the locked worker dependencies. Set the terminal
+backend in the pilot's launching environment to select Rust. An unset
+backend continues to select Go.
+
+Linux uses the Unix PTY process backend and the owner-only Unix socket.
+Windows uses native ConPTY, overlapped pipes, and an owned Job Object.
+The shell receives a console's default input and output handles and its
+full Windows exit status is preserved. Closing a terminal can cancel both
+directions of pipe I/O before waiting for ConPTY. An abrupt manager exit
+closes its non-inherited job handle and terminates its owned processes.
+
+On Windows the manager binds an exclusive IPv4 loopback address. The host
+and worker prove knowledge of the current capability with a fresh nonce
+pair and HMAC-SHA256 before sending terminal data. Authorization is checked
+again before a data request runs. The capability itself stays on the
+control plane. The Go bridge watches its native parent in both pilot modes
+so host loss closes the worker's private control pipe.
+
+Use the worker unit suite and `--test manager_direct_windows` for the Windows
+transport regression. `REASONIX_TERMINAL_RUNTIME_TEST_BIN` can point that
+fixture at a transferred, exact worker. The Go integration fixture uses
+`REASONIX_TERMINAL_TEST_RUST_DIRECT_WORKER_BIN` on both platforms and checks
+live Shell I/O, old-lease revocation and terminal retention after model
+replacement. Windows package launch and pre-24H2 ConPTY behavior require
+their own native runs.
+
+The Linux ARM64 acceptance used Alpine's 6.12.114 kernel, a real `devpts`
+mount and an unprivileged guest process. All 16 Rust cases passed, including
+the raw-byte, resize, backpressure and manager-kill tests. The Go bridge
+suite passed live Rust PTY I/O, lease replacement and parent death.
+
+The Windows 11 ARM64 acceptance used build 26300. Nine worker tests, two
+direct wire tests, and two tests of the native host transport passed.
+The Go bridge suite passed its live ConPTY and parent-death cases. The
+Windows x64 Tauri host passed a full cross-check. These runs cover the
+process and transport layers. Packaged AppImage and NSIS WebView
+acceptance and platform-level performance comparisons are still pending.

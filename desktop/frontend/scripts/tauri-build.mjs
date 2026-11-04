@@ -3,7 +3,8 @@ import { spawnSync } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveBuildRunner, resolveBuildTarget, resolveBundleDirectory } from "./tauri-build-target.mjs";
-import { resolveMacOSProductName, resolveRustPtyBuild } from "./tauri-build-config.mjs";
+import { resolveMacOSProductName, resolveRustPtyBuild, resolveRustPtyCargoCommand } from "./tauri-build-config.mjs";
+import { lockedWorkerDependencies, writeRustPtyNotices } from "./tauri-build-pty-notices.mjs";
 
 const scriptDirectory = dirname(fileURLToPath(import.meta.url));
 const repositoryRoot = resolve(scriptDirectory, "../../..");
@@ -47,25 +48,35 @@ if (rustPtyArguments) {
   ], { cwd: repositoryRoot, encoding: "utf8" });
   if (workerMetadata.error) throw workerMetadata.error;
   if (workerMetadata.status !== 0) throw new Error(`Could not resolve locked PTY worker dependencies: ${workerMetadata.stderr.trim()}`);
-  // The pilot ships the Cua edition's existing notices. Refuse to package a
-  // newly pinned worker dependency until those notices cover that exact crate.
-  const noticesPath = join(repositoryRoot, "desktop", "cua-runtime", "generated-notices", "dependency-index.json");
-  const notices = JSON.parse(readFileSync(noticesPath, "utf8"));
-  if (notices.target !== requestedTarget) throw new Error("Build the Cua notices for the PTY pilot's macOS target first");
-  const covered = new Set(notices.dependencies.map(({ name, version }) => `${name}@${version}`));
-  for (const dependency of JSON.parse(workerMetadata.stdout).packages) {
-    if (dependency.source && !covered.has(`${dependency.name}@${dependency.version}`)) {
-      throw new Error(`Cua notices do not cover the PTY worker dependency ${dependency.name}@${dependency.version}`);
+  const dependencies = lockedWorkerDependencies(JSON.parse(workerMetadata.stdout));
+  if (process.platform === "darwin") {
+    // The macOS pilot ships the Cua edition's existing notices. Their exact
+    // crate coverage and target must match the locked worker dependencies.
+    const noticesPath = join(repositoryRoot, "desktop", "cua-runtime", "generated-notices", "dependency-index.json");
+    const notices = JSON.parse(readFileSync(noticesPath, "utf8"));
+    if (notices.target !== requestedTarget) throw new Error("Build the Cua notices for the PTY pilot's macOS target first");
+    const covered = new Set(notices.dependencies.map(({ name, version }) => `${name}@${version}`));
+    for (const dependency of dependencies) {
+      if (!covered.has(`${dependency.name}@${dependency.version}`)) {
+        throw new Error(`Cua notices do not cover the PTY worker dependency ${dependency.name}@${dependency.version}`);
+      }
     }
+  } else {
+    writeRustPtyNotices(join(workerTarget, "generated-notices"), requestedTarget, dependencies);
   }
-  const workerBuild = spawnSync("cargo", [
-    "build", ...workerCargoArgs, "--target-dir", workerTarget, "--target", requestedTarget, "--release", "--bin", "reasonix-terminal-runtime",
-  ], { cwd: repositoryRoot, stdio: "inherit" });
+  const workerBuild = spawnSync("cargo", resolveRustPtyCargoCommand(windowsBuild, workerCargoArgs, workerTarget, requestedTarget), {
+    cwd: repositoryRoot, stdio: "inherit",
+  });
   if (workerBuild.error) throw workerBuild.error;
   if (workerBuild.status !== 0) process.exit(workerBuild.status ?? 1);
+  const workerBinary = join(workerTarget, requestedTarget, "release", `reasonix-terminal-runtime${extension}`);
+  const worker = lstatSync(workerBinary);
+  if (!worker.isFile() || (!windowsBuild && !(worker.mode & 0o111))) {
+    throw new Error("Rust PTY pilot requires the exact executable worker for its target");
+  }
   copyFileSync(
-    join(workerTarget, requestedTarget, "release", "reasonix-terminal-runtime"),
-    join(sidecarDirectory, `reasonix-terminal-runtime-${requestedTarget}`),
+    workerBinary,
+    join(sidecarDirectory, `reasonix-terminal-runtime-${requestedTarget}${extension}`),
   );
 }
 const bridgeBuild = spawnSync("go", ["build", "-trimpath", "-o", bridgeBinary, "./cmd/reasonix-desktop-bridge"], {

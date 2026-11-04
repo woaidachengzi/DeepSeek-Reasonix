@@ -45,6 +45,12 @@ const MAX_SHADOW_SESSIONS: usize = 10_000;
 const MAX_PENDING_DELETE_PAGE_SIZE: usize = 200;
 pub const PROTOCOL_VERSION: u8 = 1;
 
+fn direct_terminal_requested() -> bool {
+    cfg!(any(target_os = "macos", target_os = "linux", target_os = "windows"))
+        && std::env::var_os("REASONIX_DESKTOP_TERMINAL_BACKEND")
+            .is_some_and(|value| value == "rust-direct")
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BridgeStatus {
@@ -1727,7 +1733,7 @@ pub struct BridgeSupervisor {
     process: Mutex<Option<BridgeProcess>>,
     events: Mutex<Option<EventForwarder>>,
     remote_subscriptions: crate::remote_controller::RemoteSubscriptions,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     terminal_events: Option<tauri::AppHandle>,
 }
 
@@ -1844,11 +1850,11 @@ struct BridgeProcess {
     address: SocketAddr,
     token: String,
     sidecar_instance_id: String,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     direct_terminals: Option<Arc<crate::terminal::direct::Registry>>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Drop for BridgeProcess {
     fn drop(&mut self) {
         if let Some(registry) = &self.direct_terminals {
@@ -1912,12 +1918,10 @@ impl BridgeLauncher {
             "--launch-id".into(),
             launch_id.into(),
         ];
-        #[cfg(target_os = "macos")]
-        let args = {
-            let mut args = args;
+        let mut args = args;
+        if cfg!(target_os = "macos") || direct_terminal_requested() {
             args.extend(["--host-pid".into(), std::process::id().to_string().into()]);
-            args
-        };
+        }
         // macOS ps exposes a child's launch environment even after Go unsets
         // it. Deliver the token over stdin and neutralize any inherited value.
         let token_line = format!("{token}\n");
@@ -2114,17 +2118,17 @@ impl BridgeSupervisor {
 
     fn with_app(launcher: BridgeLauncher, app: tauri::AppHandle) -> Self {
         let supervisor = Self::with_launcher(launcher);
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let supervisor = Self {
             terminal_events: Some(app),
             ..supervisor
         };
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let _ = app;
         supervisor
     }
 
-    #[cfg(any(debug_assertions, test))]
+    #[cfg(test)]
     pub(crate) fn with_binary(binary: PathBuf) -> Self {
         Self::with_launcher(BridgeLauncher::Explicit(binary))
     }
@@ -2135,7 +2139,7 @@ impl BridgeSupervisor {
             process: Mutex::new(None),
             events: Mutex::new(None),
             remote_subscriptions: crate::remote_controller::RemoteSubscriptions::default(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             terminal_events: None,
         }
     }
@@ -4865,11 +4869,9 @@ impl BridgeSupervisor {
             address: ready.address,
             token,
             sidecar_instance_id: ready.sidecar_instance_id,
-            #[cfg(unix)]
-            direct_terminals: (cfg!(target_os = "macos")
-                && std::env::var_os("REASONIX_DESKTOP_TERMINAL_BACKEND")
-                    .is_some_and(|value| value == "rust-direct"))
-            .then(|| Arc::new(crate::terminal::direct::Registry::default())),
+            #[cfg(any(unix, windows))]
+            direct_terminals: direct_terminal_requested()
+                .then(|| Arc::new(crate::terminal::direct::Registry::default())),
         })
     }
 
@@ -4987,7 +4989,7 @@ impl BridgeSupervisor {
         self.with_running_process(|running| {
             let client =
                 crate::terminal::TerminalClient::new(running.address, running.token.clone());
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             if let Some(registry) = &running.direct_terminals {
                 let app = self.terminal_events.clone();
                 return client.with_direct(

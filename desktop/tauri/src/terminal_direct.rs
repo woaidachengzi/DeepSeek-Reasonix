@@ -1,21 +1,34 @@
 //! Native-only terminal data connection. The bridge issues scoped leases;
-//! PTY commands and events use the Rust manager's private Unix socket.
+//! PTY commands and events use the Rust manager's local data connection.
 use super::{terminal_id, valid_exit, validate_output, BAD_RESPONSE, MAX_EVENT, VERSION};
 use crate::protocol_generated::{BridgeTerminalExitView, BridgeTerminalOutputView};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
+#[cfg(windows)]
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream as Stream};
 use std::{
     collections::VecDeque,
-    fs, io,
+    io,
     io::{BufRead, BufReader, Write},
-    os::unix::{
-        fs::{FileTypeExt, MetadataExt},
-        net::UnixStream,
-    },
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, Weak},
     thread,
     time::Duration,
+};
+#[cfg(unix)]
+use std::{
+    fs,
+    os::unix::{
+        fs::{FileTypeExt, MetadataExt},
+        net::UnixStream as Stream,
+    },
+    path::Path,
+};
+#[cfg(windows)]
+use {
+    hmac::{Hmac, Mac},
+    rand::TryRngCore,
+    sha2::Sha256,
 };
 
 const UNAVAILABLE: &str = "terminal_unavailable";
@@ -30,7 +43,8 @@ pub(super) type Bind = Arc<dyn Fn() -> Result<Endpoint, String> + Send + Sync>;
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Endpoint {
-    path: PathBuf,
+    path: Option<PathBuf>,
+    address: Option<String>,
     epoch: u64,
     token: String,
 }
@@ -54,11 +68,20 @@ enum Frame {
 }
 
 struct Lines {
-    reader: BufReader<UnixStream>,
+    reader: BufReader<Stream>,
     partial: Vec<u8>,
 }
 
 impl Lines {
+    fn send(&mut self, value: &Value) -> Result<(), String> {
+        let mut bytes = serde_json::to_vec(value).map_err(|_| BAD_RESPONSE)?;
+        bytes.push(b'\n');
+        self.reader
+            .get_mut()
+            .write_all(&bytes)
+            .map_err(|_| UNAVAILABLE.into())
+    }
+
     fn next(&mut self) -> io::Result<&[u8]> {
         loop {
             let source = self.reader.fill_buf()?;
@@ -88,19 +111,7 @@ impl Lines {
 
 impl Endpoint {
     pub(super) fn validate(self) -> Result<Self, String> {
-        let parent = self.path.parent().ok_or(BAD_RESPONSE)?;
-        let suffix = parent
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_prefix("reasonix-terminal-"))
-            .filter(|suffix| {
-                !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
-            });
-        if parent.parent() != Some(Path::new("/tmp"))
-            || self.path.file_name().and_then(|name| name.to_str()) != Some("socket")
-            || suffix.is_none()
-            || self.path.as_os_str().len() > 100
-            || self.epoch == 0
+        if self.epoch == 0
             || self.token.len() != 64
             || !self
                 .token
@@ -109,15 +120,53 @@ impl Endpoint {
         {
             return Err(BAD_RESPONSE.into());
         }
+        #[cfg(unix)]
+        self.socket_path()?;
+        #[cfg(windows)]
+        self.loopback_address()?;
         Ok(self)
     }
 
-    fn exchange(&self, command: Value) -> Result<(Lines, Value), String> {
+    #[cfg(unix)]
+    fn socket_path(&self) -> Result<&Path, String> {
+        let path = self.path.as_deref().ok_or(BAD_RESPONSE)?;
+        let parent = path.parent().ok_or(BAD_RESPONSE)?;
+        let suffix = parent
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("reasonix-terminal-"))
+            .filter(|suffix| {
+                !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            });
+        if parent.parent() != Some(Path::new("/tmp"))
+            || path.file_name().and_then(|name| name.to_str()) != Some("socket")
+            || suffix.is_none()
+            || path.as_os_str().len() > 100
+            || self.address.is_some()
+        {
+            return Err(BAD_RESPONSE.into());
+        }
+        Ok(path)
+    }
+
+    #[cfg(windows)]
+    fn loopback_address(&self) -> Result<SocketAddr, String> {
+        let address = self.address.as_deref().ok_or(BAD_RESPONSE)?;
+        let addr: SocketAddrV4 = address.parse().map_err(|_| BAD_RESPONSE)?;
+        if self.path.is_some() || *addr.ip() != Ipv4Addr::LOCALHOST || addr.port() == 0 {
+            return Err(BAD_RESPONSE.into());
+        }
+        Ok(addr.into())
+    }
+
+    #[cfg(unix)]
+    fn connect(&self) -> Result<Stream, String> {
         // The endpoint is issued by the exact authenticated bridge. The path
         // format and ownership also exclude aliases and renderer-selected I/O.
-        let parent = fs::symlink_metadata(self.path.parent().ok_or(UNAVAILABLE)?)
-            .map_err(|_| UNAVAILABLE)?;
-        let socket = fs::symlink_metadata(&self.path).map_err(|_| UNAVAILABLE)?;
+        let path = self.socket_path()?;
+        let parent =
+            fs::symlink_metadata(path.parent().ok_or(UNAVAILABLE)?).map_err(|_| UNAVAILABLE)?;
+        let socket = fs::symlink_metadata(path).map_err(|_| UNAVAILABLE)?;
         if !parent.is_dir()
             || parent.mode() & 0o777 != 0o700
             || !socket.file_type().is_socket()
@@ -126,25 +175,39 @@ impl Endpoint {
         {
             return Err(UNAVAILABLE.into());
         }
-        let mut stream = UnixStream::connect(&self.path).map_err(|_| UNAVAILABLE)?;
+        Stream::connect(path).map_err(|_| UNAVAILABLE.into())
+    }
+
+    #[cfg(windows)]
+    fn connect(&self) -> Result<Stream, String> {
+        let stream = Stream::connect_timeout(&self.loopback_address()?, REQUEST_TIMEOUT)
+            .map_err(|_| UNAVAILABLE)?;
+        stream.set_nodelay(true).map_err(|_| UNAVAILABLE)?;
+        Ok(stream)
+    }
+
+    fn exchange(&self, command: Value) -> Result<(Lines, Value), String> {
+        let stream = self.connect()?;
         stream
             .set_read_timeout(Some(REQUEST_TIMEOUT))
             .map_err(|_| UNAVAILABLE)?;
         stream
             .set_write_timeout(Some(REQUEST_TIMEOUT))
             .map_err(|_| UNAVAILABLE)?;
-        let mut command = command;
-        let fields = command.as_object_mut().ok_or(BAD_RESPONSE)?;
-        fields.insert("id".into(), json!(1));
-        fields.insert("epoch".into(), json!(self.epoch));
-        fields.insert("token".into(), json!(self.token));
-        let mut bytes = serde_json::to_vec(&command).map_err(|_| BAD_RESPONSE)?;
-        bytes.push(b'\n');
-        stream.write_all(&bytes).map_err(|_| UNAVAILABLE)?;
         let mut lines = Lines {
             reader: BufReader::new(stream),
             partial: Vec::new(),
         };
+        #[cfg(unix)]
+        let token = self.token.clone();
+        #[cfg(windows)]
+        let token = self.authenticate(&mut lines)?;
+        let mut command = command;
+        let fields = command.as_object_mut().ok_or(BAD_RESPONSE)?;
+        fields.insert("id".into(), json!(1));
+        fields.insert("epoch".into(), json!(self.epoch));
+        fields.insert("token".into(), json!(token));
+        lines.send(&command)?;
         let reply: Reply = lines.decode().map_err(|_| UNAVAILABLE)?;
         if reply.kind != "response" || reply.id != 1 {
             return Err(BAD_RESPONSE.into());
@@ -165,6 +228,46 @@ impl Endpoint {
         .into())
     }
 
+    #[cfg(windows)]
+    fn authenticate(&self, lines: &mut Lines) -> Result<String, String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Proof {
+            #[serde(rename = "type")]
+            kind: String,
+            nonce: String,
+            mac: String,
+        }
+
+        let mut random = [0u8; 32];
+        rand::rngs::OsRng
+            .try_fill_bytes(&mut random)
+            .map_err(|_| UNAVAILABLE)?;
+        let nonce = encode_hex(&random);
+        lines.send(&json!({"type":"hello", "epoch":self.epoch, "nonce":nonce}))?;
+        let proof: Proof = lines.decode().map_err(|_| UNAVAILABLE)?;
+        if proof.kind != "proof" || !hex_32(&proof.nonce) {
+            return Err(UNAVAILABLE.into());
+        }
+        let supplied = decode_hex_32(&proof.mac).ok_or(UNAVAILABLE)?;
+        let mac = |role| {
+            let mut mac =
+                Hmac::<Sha256>::new_from_slice(self.token.as_bytes()).map_err(|_| UNAVAILABLE)?;
+            mac.update(
+                format!(
+                    "reasonix-terminal-v1|{role}|{}|{nonce}|{}",
+                    self.epoch, proof.nonce
+                )
+                .as_bytes(),
+            );
+            Ok::<_, &str>(mac)
+        };
+        mac("server")?
+            .verify_slice(&supplied)
+            .map_err(|_| UNAVAILABLE)?;
+        Ok(encode_hex(&mac("client")?.finalize().into_bytes()))
+    }
+
     fn subscribe(&self) -> Result<Lines, String> {
         let (lines, value) = self.exchange(json!({"op":"subscribe"}))?;
         if !value.is_null() {
@@ -183,6 +286,37 @@ impl Endpoint {
         let (_, value) = self.exchange(command)?;
         serde_json::from_value(value).map_err(|_| BAD_RESPONSE.into())
     }
+}
+
+#[cfg(windows)]
+fn hex_32(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+#[cfg(windows)]
+fn decode_hex_32(value: &str) -> Option<[u8; 32]> {
+    if !hex_32(value) {
+        return None;
+    }
+    let mut bytes = [0; 32];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(bytes)
+}
+
+#[cfg(windows)]
+fn encode_hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        encoded.push(DIGITS[(byte >> 4) as usize] as char);
+        encoded.push(DIGITS[(byte & 15) as usize] as char);
+    }
+    encoded
 }
 
 struct Slot {
@@ -390,5 +524,74 @@ fn monitor(slot: Weak<Slot>, session: &str, bind: Bind, sink: Sink, mut lines: L
                 return;
             }
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn fake_windows_server_never_receives_terminal_data_or_capability() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let peer = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
+            let mut lines = Lines {
+                reader: BufReader::new(stream),
+                partial: Vec::new(),
+            };
+            let hello: Value = lines.decode().unwrap();
+            assert_eq!(hello["type"], "hello");
+            assert_eq!(hello["epoch"], 7);
+            assert!(hello["nonce"].as_str().is_some_and(hex_32));
+            assert_eq!(hello.as_object().unwrap().len(), 3);
+            lines
+                .send(&json!({"type":"proof","nonce":"1".repeat(64),"mac":"0".repeat(64)}))
+                .unwrap();
+            assert_eq!(
+                lines.next().unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+        });
+        let endpoint = Endpoint {
+            path: None,
+            address: Some(address),
+            epoch: 7,
+            token: "2".repeat(64),
+        };
+        let result = endpoint.validate().unwrap().request::<()>(json!({
+            "op":"input", "terminalId":"0".repeat(32), "data":"sensitive terminal input",
+        }));
+        assert_eq!(result.unwrap_err(), UNAVAILABLE);
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn windows_requires_exact_ipv4_loopback_without_unix_path() {
+        for address in [
+            "127.0.0.2:1",
+            "0.0.0.0:1",
+            "127.0.0.1:0",
+            "[::1]:1",
+            "localhost:1",
+        ] {
+            let endpoint = Endpoint {
+                path: None,
+                address: Some(address.into()),
+                epoch: 7,
+                token: "2".repeat(64),
+            };
+            assert!(endpoint.validate().is_err(), "{address}");
+        }
+        let endpoint = Endpoint {
+            path: Some("other".into()),
+            address: Some("127.0.0.1:1".into()),
+            epoch: 7,
+            token: "2".repeat(64),
+        };
+        assert!(endpoint.validate().is_err());
     }
 }

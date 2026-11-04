@@ -1,0 +1,14 @@
+{
+  "productName": "Reasonix Tauri PTY Pilot",
+  "identifier": "io.reasonix.desktop.terminal-pilot",
+  "bundle": {
+    "createUpdaterArtifacts": false,
+    "externalBin": [
+      "binaries/reasonix-desktop-bridge",
+      "binaries/reasonix-terminal-runtime"
+    ],
+    "resources": { "../terminal-runtime/target/generated-notices/": "terminal-runtime-notices/" },
+    "windows": { "nsis": { "startMenuFolder": "Reasonix Tauri PTY Pilot" } }
+  },
+  "plugins": { "updater": { "endpoints": [] } }
+}

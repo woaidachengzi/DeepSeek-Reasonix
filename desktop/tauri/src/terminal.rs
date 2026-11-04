@@ -7,7 +7,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use std::{collections::HashSet, net::SocketAddr, time::Duration};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[path = "terminal_direct.rs"]
 pub(crate) mod direct;
 
@@ -218,7 +218,7 @@ pub fn terminal_event(event: &BridgeEvent) -> Option<Result<BridgeEvent, String>
 pub struct TerminalClient {
     address: SocketAddr,
     token: String,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     direct: Option<(std::sync::Arc<direct::Registry>, direct::Sink)>,
 }
 impl TerminalClient {
@@ -226,12 +226,12 @@ impl TerminalClient {
         Self {
             address,
             token,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             direct: None,
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn with_direct(
         mut self,
         registry: std::sync::Arc<direct::Registry>,
@@ -241,7 +241,7 @@ impl TerminalClient {
         self
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn connect_direct(&self, session: &str) -> Result<Option<direct::Endpoint>, String> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -317,7 +317,7 @@ impl TerminalClient {
     ) -> Result<BridgeTerminalWorkspaceResponse, String> {
         let envelope: BridgeTerminalWorkspaceResponse =
             self.request("GET", &workspace_path(&request.session_id)?, None, None)?;
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let envelope = if envelope.workspace.available && !envelope.workspace.read_only {
             let mut envelope = envelope;
             if let Some(endpoint) = self.connect_direct(&request.session_id)? {
@@ -362,7 +362,7 @@ impl TerminalClient {
             return Err(INVALID.into());
         }
         request_id(&request.request_id)?;
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         self.connect_direct(&request.session_id)?;
         let envelope: BridgeTerminalSessionResponse = self.request(
             "POST",
@@ -386,7 +386,7 @@ impl TerminalClient {
     }
     fn read_output(&self, request: &TargetRequest) -> Result<BridgeTerminalOutputResponse, String> {
         let target = target_path(&request.session_id, &request.terminal_id)?;
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if let Some((registry, _)) = &self.direct {
             let output = registry.endpoint(&request.session_id)?.request(json!({
                 "op":"output", "terminalId":request.terminal_id,
@@ -409,7 +409,7 @@ impl TerminalClient {
     ) -> Result<BridgeTerminalActionResponse, String> {
         let target = target_path(session, terminal)?;
         request_id(id)?;
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if let Some((registry, _)) = &self.direct {
             let mut fields = match body {
                 Some(Value::Object(fields)) => fields,
