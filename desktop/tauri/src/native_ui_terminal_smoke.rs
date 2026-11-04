@@ -273,36 +273,39 @@ fn colored_marker(text: &str) -> bool {
 
 #[cfg(windows)]
 fn windows_shell_probe(app: &AppHandle, retained: bool) -> Result<(), String> {
-    // Keep input ASCII and bypass interactive PowerShell editing. The script
-    // emits the owning cmd PID, not the transient PowerShell process ID.
-    let command = if retained { "retained" } else { "initial" };
-    input(
-        app,
-        &format!(
-            "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\\owned-tty-probe.ps1 {command}\r"
-        ),
-    )
-}
-
-#[cfg(windows)]
-fn prepare_windows_probe(cwd: &Path) -> Result<(), String> {
-    std::fs::write(
-        cwd.join("owned-tty-probe.ps1"),
-        concat!(
-            "param([string]$stage)\r\n",
-            "$parent = (Get-CimInstance Win32_Process -Filter ('ProcessId=' + $PID)).ParentProcessId\r\n",
-            "if ((Get-Process -Id $parent).ProcessName -ne 'cmd') { exit 9 }\r\n",
-            "if ($stage -eq 'retained') { Write-Output ('retained-terminal:' + $parent); exit }\r\n",
-            "Write-Output ('owned-terminal:' + $parent)\r\n",
-            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\r\n",
-            "$color = [Console]::ForegroundColor\r\n",
-            "[Console]::ForegroundColor = [ConsoleColor]::DarkGreen\r\n",
-            "[Console]::WriteLine(('{0}{1}-output' -f [char]0x4e2d,[char]0x6587))\r\n",
-            "[Console]::ForegroundColor = $color\r\n",
-            "Write-Output ('owned-cwd:' + (Get-Location).ProviderPath)\r\n",
-        ),
-    )
-    .map_err(|_| "create private Windows terminal probe".into())
+    // EncodedCommand uses UTF-16LE and keeps markers out of cmd's echo. The
+    // probe uses cmd's real console and identifies the persistent parent.
+    const START: &str = concat!(
+        "$ErrorActionPreference='Stop'\n",
+        "Write-Output 'owned-powershell:started'\n",
+        "$parent=(Get-CimInstance Win32_Process -Filter ('ProcessId='+$PID)).ParentProcessId\n",
+        "if ((Get-Process -Id $parent).ProcessName -ne 'cmd') { exit 9 }\n",
+    );
+    const INITIAL: &str = concat!(
+        "Write-Output ('owned-cwd:'+(Get-Location).ProviderPath)\n",
+        "if ($Host.UI.RawUI.WindowSize.Width -gt 0) { Write-Output ('owned-terminal:'+$parent) }\n",
+        "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false)\n",
+        "$color=[Console]::ForegroundColor\n",
+        "[Console]::ForegroundColor=[ConsoleColor]::DarkGreen\n",
+        "[Console]::WriteLine(('{0}{1}-output' -f [char]0x4e2d,[char]0x6587))\n",
+        "[Console]::ForegroundColor=$color\n",
+    );
+    let probe = if retained {
+        "Write-Output ('retained-terminal:'+$parent)\n"
+    } else {
+        INITIAL
+    };
+    let bytes: Vec<_> = START
+        .encode_utf16()
+        .chain(probe.encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let encoded = STANDARD.encode(bytes);
+    let mut command = format!(
+        r#"echo owned-next-%OS% & "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -EncodedCommand {encoded}"#
+    );
+    command.push('\r');
+    input(app, &command)
 }
 
 fn owned_pid(
@@ -384,7 +387,15 @@ fn owned_pid(
             }
         }
         if Instant::now() >= deadline {
-            return Err(format!("native xterm input did not produce an owned TTY receipt (pid={}, cwd={cwd_seen}, color={color_seen})", tty.is_some()));
+            let message = format!("native xterm input did not produce an owned TTY receipt (pid={}, cwd={cwd_seen}, color={color_seen})", tty.is_some());
+            #[cfg(windows)]
+            let message = format!(
+                "{message}; second cmd={}, PowerShell started={}, Unicode={}",
+                text.contains("owned-next-Windows_NT"),
+                text.contains("owned-powershell:started"),
+                text.contains("中文-output")
+            );
+            return Err(message);
         }
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -450,8 +461,6 @@ pub fn run(app: &AppHandle, directory: &Path) -> Result<(), String> {
         "terminal-workspace 中文"
     });
     std::fs::create_dir(&workspace).map_err(|_| "create private terminal workspace")?;
-    #[cfg(windows)]
-    prepare_windows_probe(&workspace)?;
     let supervisor = app.state::<BridgeSupervisor>();
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     let backend = {
