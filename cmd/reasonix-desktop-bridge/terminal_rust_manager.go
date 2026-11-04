@@ -54,6 +54,8 @@ type rustManagerCommand struct {
 	Rows       int              `json:"rows,omitempty"`
 	Title      string           `json:"title,omitempty"`
 	Shell      string           `json:"shell,omitempty"`
+	Epoch      uint64           `json:"epoch,omitempty"`
+	Token      string           `json:"token,omitempty"`
 }
 
 type rustManagerFrame struct {
@@ -73,6 +75,11 @@ type rustTerminalManager struct {
 	cmd       *exec.Cmd
 	input     *os.File
 
+	directSocket string
+	directMu     sync.Mutex
+	directEpoch  uint64
+	directToken  string
+
 	gate     chan struct{}
 	nextID   uint64 // protected by gate
 	pending  atomic.Uint64
@@ -89,6 +96,14 @@ type rustTerminalManager struct {
 var _ terminalManager = (*rustTerminalManager)(nil)
 
 func newRustTerminalManager(root, sessionID string, events *desktopbridge.EventStream, worker string) (terminalManager, error) {
+	manager, err := startRustTerminalManager(root, sessionID, events, worker, false)
+	if err != nil {
+		return nil, err
+	}
+	return manager, nil
+}
+
+func startRustTerminalManager(root, sessionID string, events *desktopbridge.EventStream, worker string, direct bool) (*rustTerminalManager, error) {
 	if runtime.GOOS != "darwin" || strings.TrimSpace(sessionID) == "" || !filepath.IsAbs(worker) {
 		return nil, desktopbridge.ErrTerminalUnavailable
 	}
@@ -111,17 +126,31 @@ func newRustTerminalManager(root, sessionID string, events *desktopbridge.EventS
 		return nil, desktopbridge.ErrTerminalUnavailable
 	}
 	defer childOutput.Close()
-	cmd := exec.Command(worker, "--manager")
+	args := []string{"--manager"}
+	var directSocket string
+	if direct {
+		dir, err := os.MkdirTemp("/tmp", "reasonix-terminal-")
+		if err != nil {
+			_ = input.Close()
+			_ = output.Close()
+			return nil, desktopbridge.ErrTerminalUnavailable
+		}
+		directSocket = filepath.Join(dir, "socket")
+		args = []string{"--manager-direct", directSocket}
+	}
+	cmd := exec.Command(worker, args...)
 	cmd.Env = []string{}
 	cmd.Stdin, cmd.Stdout = childInput, childOutput
 	if err := cmd.Start(); err != nil {
 		_ = input.Close()
 		_ = output.Close()
+		removeRustTerminalSocket(directSocket)
 		return nil, desktopbridge.ErrTerminalUnavailable
 	}
 	m := &rustTerminalManager{
 		policy: policy, sessionID: sessionID, events: events, cmd: cmd, input: input,
-		gate: make(chan struct{}, 1), response: make(chan rustManagerFrame, 1),
+		directSocket: directSocket,
+		gate:         make(chan struct{}, 1), response: make(chan rustManagerFrame, 1),
 		stopping: make(chan struct{}), done: make(chan struct{}),
 	}
 	m.close = sync.OnceValue(m.shutdown)
@@ -157,6 +186,7 @@ func (m *rustTerminalManager) monitor(output *os.File) {
 	if err := m.cmd.Wait(); err != nil || !clean || !m.closing.Load() {
 		m.exitErr = desktopbridge.ErrTerminalUnavailable
 	}
+	removeRustTerminalSocket(m.directSocket)
 	close(m.done)
 }
 
@@ -180,7 +210,7 @@ func (m *rustTerminalManager) readFrames(output *os.File) bool {
 			}
 		case "output":
 			var output desktopbridge.TerminalOutputView
-			if !frame.isEvent() || !decodeRustManager(frame.Value, &output) ||
+			if m.directSocket != "" || !frame.isEvent() || !decodeRustManager(frame.Value, &output) ||
 				!validRustManagerOutput(output, 8<<10) || output.Start == output.End {
 				return false
 			}
@@ -189,7 +219,7 @@ func (m *rustTerminalManager) readFrames(output *os.File) bool {
 			}
 		case "exit":
 			var exit desktopbridge.TerminalExitView
-			if !frame.isEvent() || !decodeRustManager(frame.Value, &exit) ||
+			if m.directSocket != "" || !frame.isEvent() || !decodeRustManager(frame.Value, &exit) ||
 				!validRustManagerID(exit.ID) || !validRustManagerExit(exit.ExitCode) {
 				return false
 			}
@@ -234,7 +264,7 @@ func (m *rustTerminalManager) request(ctx context.Context, command rustManagerCo
 		return desktopbridge.ErrTerminalUnavailable
 	default:
 	}
-	if m.closing.Load() && command.Op != "shutdown" {
+	if m.closing.Load() && command.Op != "shutdown" && command.Op != "revoke" {
 		return desktopbridge.ErrTerminalUnavailable
 	}
 	if err := ctx.Err(); err != nil {
@@ -449,8 +479,14 @@ func (m *rustTerminalManager) Close() error { return m.close() }
 
 func (m *rustTerminalManager) shutdown() error {
 	m.closing.Store(true)
+	var err error
+	if m.directSocket != "" {
+		err = m.revoke()
+	}
 	deadline := time.Now().Add(rustManagerCloseTimeout)
-	err := m.request(context.Background(), rustManagerCommand{Op: "shutdown"}, nil, deadline)
+	if err == nil {
+		err = m.request(context.Background(), rustManagerCommand{Op: "shutdown"}, nil, deadline)
+	}
 	m.stop()
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()

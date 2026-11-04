@@ -446,6 +446,14 @@ func (p *RuntimePool) TerminalWorkspace(sessionID string) (TerminalWorkspaceView
 	return slot.TerminalWorkspace(sessionID)
 }
 
+func (p *RuntimePool) BindTerminal(sessionID string) (TerminalEndpoint, error) {
+	slot, err := p.slot(sessionID)
+	if err != nil {
+		return TerminalEndpoint{}, err
+	}
+	return slot.BindTerminal(sessionID)
+}
+
 func (p *RuntimePool) CreateTerminal(ctx context.Context, sessionID, path, shellID string) (TerminalSessionView, error) {
 	slot, err := p.slot(sessionID)
 	if err != nil {

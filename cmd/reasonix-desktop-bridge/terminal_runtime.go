@@ -26,6 +26,8 @@ type terminalManager interface {
 
 type terminalManagerFactory func(string, string, *desktopbridge.EventStream) (terminalManager, error)
 
+const rustDirectTerminalBackend = "rust-direct"
+
 // The ordinary Go backend remains the default. An explicit Rust pilot can
 // only execute the worker shipped alongside this bridge, never a renderer-
 // supplied executable or a program resolved through PATH.
@@ -42,13 +44,20 @@ func configuredTerminalStarter() desktopterminal.ProcessStarter {
 	}
 }
 
-func configuredRustTerminalManager() terminalManagerFactory {
-	if os.Getenv("REASONIX_DESKTOP_TERMINAL_BACKEND") != "rust-manager" {
+func configuredRustTerminalManager(backend string) terminalManagerFactory {
+	if backend != "rust-manager" && backend != rustDirectTerminalBackend {
 		return nil
 	}
 	worker := bundledTerminalWorker()
 	return func(root, sessionID string, events *desktopbridge.EventStream) (terminalManager, error) {
-		return newRustTerminalManager(root, sessionID, events, worker)
+		if backend == "rust-manager" {
+			return newRustTerminalManager(root, sessionID, events, worker)
+		}
+		manager, err := startRustTerminalManager(root, sessionID, events, worker, true)
+		if err != nil {
+			return nil, err
+		}
+		return manager, nil
 	}
 }
 
@@ -101,7 +110,31 @@ func (r *controllerRuntime) TerminalWorkspace() (desktopbridge.TerminalWorkspace
 	if err != nil {
 		return desktopbridge.TerminalWorkspaceView{}, err
 	}
+	if direct, ok := manager.(*rustTerminalManager); ok && direct.directSocket != "" {
+		if !direct.directAvailable() {
+			return desktopbridge.TerminalWorkspaceView{}, desktopbridge.ErrTerminalUnavailable
+		}
+		// The native host reads sessions over the worker socket. Go owns
+		// shell policy and still uses the full manager list for eviction.
+		return desktopbridge.TerminalWorkspaceView{
+			Available: true, Sessions: []desktopbridge.TerminalSessionView{}, Shells: direct.policy.ShellOptions(),
+		}, nil
+	}
 	return manager.Workspace()
+}
+
+func (r *controllerRuntime) BindTerminal() (desktopbridge.TerminalEndpoint, error) {
+	r.terminalMu.Lock()
+	defer r.terminalMu.Unlock()
+	manager, err := r.terminalOwnerLocked()
+	if err != nil {
+		return desktopbridge.TerminalEndpoint{}, err
+	}
+	direct, ok := manager.(*rustTerminalManager)
+	if !ok || direct.directSocket == "" {
+		return desktopbridge.TerminalEndpoint{}, desktopbridge.ErrTerminalUnavailable
+	}
+	return direct.bind()
 }
 
 func (r *controllerRuntime) CreateTerminal(ctx context.Context, path, shellID string) (desktopbridge.TerminalSessionView, error) {

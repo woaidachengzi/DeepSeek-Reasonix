@@ -25,6 +25,11 @@ func (r *controllerRuntime) RetainTerminals() (desktopbridge.TerminalRetention, 
 	if r.terminalCreating != 0 {
 		return nil, desktopbridge.ErrTerminalBusy
 	}
+	if manager, ok := r.terminals.(*rustTerminalManager); ok && manager.directSocket != "" {
+		if err := manager.revoke(); err != nil {
+			return nil, err
+		}
+	}
 	lease := &retainedTerminals{source: r, manager: r.terminals}
 	r.terminals = nil
 	r.terminalsClosed = true

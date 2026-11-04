@@ -75,6 +75,7 @@ type bridgeServer struct {
 	runtimes                desktopbridge.SessionManager
 	agentPreferencesMu      sync.Mutex
 	events                  *desktopbridge.EventStream
+	terminalDirect          bool
 	requestIDs              *idempotencyLedger
 	remoteSessions          *previewRemoteSessions
 	remoteServeMu           *remoteServeMutexes
@@ -266,7 +267,8 @@ func runWithContext(ctx context.Context, cfg config, token string) (runErr error
 	factory := newControllerFactory(events)
 	factory.ownedEvents = ownedEvents
 	factory.startTerminal = configuredTerminalStarter()
-	factory.newTerminalManager = configuredRustTerminalManager()
+	terminalBackend := os.Getenv("REASONIX_DESKTOP_TERMINAL_BACKEND")
+	factory.newTerminalManager = configuredRustTerminalManager(terminalBackend)
 	manager := desktopbridge.NewRuntimePool(factory)
 	defer func() {
 		if err := manager.Shutdown(); err != nil {
@@ -274,6 +276,7 @@ func runWithContext(ctx context.Context, cfg config, token string) (runErr error
 		}
 	}()
 	bridge := newBridgeServerWithEvents(token, instanceID, manager, events)
+	bridge.terminalDirect = terminalBackend == rustDirectTerminalBackend
 	bridge.ownedEvents = ownedEvents
 	bridge.botRuntime.configureDesktop(manager, bridge.remoteSessions, ownedEvents)
 	bridge.botRuntime.refreshAsync(ctx)

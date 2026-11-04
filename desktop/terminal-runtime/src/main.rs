@@ -1,4 +1,5 @@
 mod manager;
+mod manager_direct;
 mod manager_process;
 mod manager_wire;
 mod protocol;
@@ -20,9 +21,12 @@ const DRAIN_TIME: Duration = Duration::from_millis(500);
 
 fn main() {
     let mut args = std::env::args_os().skip(1);
-    let result = match (args.next(), args.next()) {
-        (None, None) => run(),
-        (Some(mode), None) if mode == "--manager" => manager_wire::run(),
+    let result = match (args.next(), args.next(), args.next()) {
+        (None, None, None) => run(),
+        (Some(mode), None, None) if mode == "--manager" => manager_wire::run(),
+        (Some(mode), Some(path), None) if mode == "--manager-direct" => {
+            manager_wire::run_direct(std::path::Path::new(&path))
+        }
         _ => Err(protocol::invalid()),
     };
     if result.is_err() {

@@ -2,10 +2,11 @@
 //! already-admitted terminal operations, never renderer requests or auth.
 
 use crate::manager::{Error, Event, Manager, Spec};
-use crate::{manager_process, protocol, unix};
+use crate::{manager_direct, manager_process, protocol, unix};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use std::io;
+use std::path::Path;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError},
@@ -61,6 +62,13 @@ enum Operation {
     Close {
         terminal_id: String,
     },
+    Grant {
+        epoch: u64,
+        token: String,
+    },
+    Revoke {
+        epoch: u64,
+    },
     Shutdown {},
 }
 
@@ -81,6 +89,50 @@ struct EventFrame<T> {
     #[serde(rename = "type")]
     kind: &'static str,
     value: T,
+}
+
+pub(super) fn response_line<T: Serialize>(
+    id: u64,
+    result: Result<T, Error>,
+) -> io::Result<Vec<u8>> {
+    let (value, error) = match result {
+        Ok(value) => (Some(value), None),
+        Err(error) => (
+            None,
+            Some(match error {
+                Error::Unavailable => "unavailable",
+                Error::NotFound => "not_found",
+                Error::Invalid => "invalid",
+                Error::Busy => "busy",
+            }),
+        ),
+    };
+    encode_line(&Response {
+        kind: "response",
+        id,
+        ok: error.is_none(),
+        value,
+        error,
+    })
+}
+
+pub(super) fn event_line(event: Event) -> io::Result<Vec<u8>> {
+    match event {
+        Event::Output(value) => encode_line(&EventFrame {
+            kind: "output",
+            value,
+        }),
+        Event::Exit(value) => encode_line(&EventFrame {
+            kind: "exit",
+            value,
+        }),
+    }
+}
+
+fn encode_line<T: Serialize>(frame: &T) -> io::Result<Vec<u8>> {
+    let mut data = serde_json::to_vec(frame).map_err(|_| protocol::invalid())?;
+    data.push(b'\n');
+    Ok(data)
 }
 
 struct Writer {
@@ -110,13 +162,12 @@ impl Writer {
         Ok((writer, thread))
     }
 
-    fn publish<T: Serialize>(&self, frame: &T) -> io::Result<()> {
+    fn publish(&self, data: io::Result<Vec<u8>>) -> io::Result<()> {
         if self.failed.load(Ordering::Acquire) {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         let result = (|| {
-            let mut data = serde_json::to_vec(frame).map_err(|_| protocol::invalid())?;
-            data.push(b'\n');
+            let mut data = data?;
             // A brief burst can use the queue, with bounded wait for a busy
             // writer. Persistent overflow invalidates the owner instead of
             // silently dropping a byte range.
@@ -187,38 +238,11 @@ impl Writer {
     }
 
     fn reply<T: Serialize>(&self, id: u64, result: Result<T, Error>) -> io::Result<()> {
-        let (value, error) = match result {
-            Ok(value) => (Some(value), None),
-            Err(error) => (
-                None,
-                Some(match error {
-                    Error::Unavailable => "unavailable",
-                    Error::NotFound => "not_found",
-                    Error::Invalid => "invalid",
-                    Error::Busy => "busy",
-                }),
-            ),
-        };
-        self.publish(&Response {
-            kind: "response",
-            id,
-            ok: error.is_none(),
-            value,
-            error,
-        })
+        self.publish(response_line(id, result))
     }
 
     fn event(&self, event: Event) {
-        let _ = match event {
-            Event::Output(value) => self.publish(&EventFrame {
-                kind: "output",
-                value,
-            }),
-            Event::Exit(value) => self.publish(&EventFrame {
-                kind: "exit",
-                value,
-            }),
-        };
+        let _ = self.publish(event_line(event));
     }
 }
 
@@ -252,8 +276,24 @@ impl Lines {
     }
 }
 
-fn dispatch(manager: &Manager, writer: &Writer, request: Request) -> io::Result<bool> {
+fn dispatch(
+    manager: &Manager,
+    writer: &Writer,
+    direct: Option<&manager_direct::Server>,
+    request: Request,
+) -> io::Result<bool> {
     let id = request.id;
+    if direct.is_some()
+        && matches!(
+            request.operation,
+            Operation::Output { .. }
+                | Operation::Input { .. }
+                | Operation::Resize { .. }
+                | Operation::Rename { .. }
+        )
+    {
+        return writer.reply(id, Err::<(), _>(Error::Invalid)).map(|_| true);
+    }
     match request.operation {
         Operation::List {} => writer.reply(id, manager.list())?,
         Operation::Create { spec, title, shell } => {
@@ -287,7 +327,18 @@ fn dispatch(manager: &Manager, writer: &Writer, request: Request) -> io::Result<
         Operation::Close { terminal_id } => {
             writer.reply(id, manager.close_terminal(&terminal_id))?
         }
+        Operation::Grant { epoch, token } => {
+            let direct = direct.ok_or_else(protocol::invalid)?;
+            writer.reply(id, direct.grant(epoch, &token))?;
+        }
+        Operation::Revoke { epoch } => {
+            let direct = direct.ok_or_else(protocol::invalid)?;
+            writer.reply(id, direct.revoke(epoch))?;
+        }
         Operation::Shutdown {} => {
+            if let Some(direct) = direct {
+                direct.fence()?;
+            }
             writer.reply(id, manager.close())?;
             return Ok(false);
         }
@@ -296,18 +347,43 @@ fn dispatch(manager: &Manager, writer: &Writer, request: Request) -> io::Result<
 }
 
 pub fn run() -> io::Result<()> {
+    run_manager(None)
+}
+
+pub fn run_direct(path: &Path) -> io::Result<()> {
+    run_manager(Some(path))
+}
+
+fn run_manager(path: Option<&Path>) -> io::Result<()> {
     unix::nonblocking(libc::STDIN_FILENO)?;
     unix::nonblocking(libc::STDOUT_FILENO)?;
     let (writer, output) = Writer::start()?;
     let sink = Arc::clone(&writer);
-    let manager = Manager::new(
+    let hub = path.map(|_| Arc::new(manager_direct::Hub::default()));
+    let event_hub = hub.clone();
+    let manager = Arc::new(Manager::new(
         |spec| {
             manager_process::start(spec)
                 .map(|process| Arc::new(process) as Arc<dyn crate::manager::Process>)
         },
-        move |event| sink.event(event),
-    );
-    let result = serve(&manager, &writer);
+        move |event| {
+            if let Some(hub) = &event_hub {
+                hub.publish(event);
+            } else {
+                sink.event(event);
+            }
+        },
+    ));
+    let direct = match (path, hub) {
+        (Some(path), Some(hub)) => Some(manager_direct::Server::bind(
+            path,
+            Arc::clone(&manager),
+            hub,
+        )?),
+        _ => None,
+    };
+    let result = serve(&manager, &writer, direct.as_ref());
+    let direct_cleanup = direct.map_or(Ok(()), manager_direct::Server::stop);
     let cleanup = if matches!(result, Ok(true)) {
         Ok(()) // Explicit shutdown already attempted to close every PTY.
     } else {
@@ -320,16 +396,26 @@ pub fn run() -> io::Result<()> {
     let flushed = output
         .join()
         .map_err(|_| io::Error::other("terminal manager writer failed"))?;
-    result.map(|_| ()).and(cleanup).and(flushed)
+    result
+        .map(|_| ())
+        .and(direct_cleanup)
+        .and(cleanup)
+        .and(flushed)
 }
 
 // True means an explicit shutdown command already attempted cleanup.
-fn serve(manager: &Manager, writer: &Writer) -> io::Result<bool> {
+fn serve(
+    manager: &Manager,
+    writer: &Writer,
+    direct: Option<&manager_direct::Server>,
+) -> io::Result<bool> {
     let mut lines = Lines::default();
     let mut last_id = 0;
     let mut buffer = [0; 8192];
     loop {
-        if writer.failed.load(Ordering::Acquire) {
+        if writer.failed.load(Ordering::Acquire)
+            || direct.is_some_and(manager_direct::Server::failed)
+        {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         if let Some(request) = lines.request()? {
@@ -337,7 +423,7 @@ fn serve(manager: &Manager, writer: &Writer) -> io::Result<bool> {
                 return Err(protocol::invalid());
             }
             last_id = request.id;
-            if !dispatch(manager, writer, request)? {
+            if !dispatch(manager, writer, direct, request)? {
                 return Ok(true);
             }
             continue;

@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/base64"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 
@@ -41,14 +42,46 @@ type terminalActionResponse struct {
 	Accepted        bool   `json:"accepted"`
 }
 
+type terminalBindResponse struct {
+	ProtocolVersion int                            `json:"protocolVersion"`
+	Endpoint        desktopbridge.TerminalEndpoint `json:"endpoint"`
+}
+
 func (b *bridgeServer) terminalRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/sessions/{id}/terminal", b.authorized(b.terminalWorkspace))
 	mux.HandleFunc("POST /v1/sessions/{id}/terminal", b.authorized(b.idempotent(8<<10, b.terminalCreate)))
+	if b.terminalDirect {
+		mux.HandleFunc("POST /v1/sessions/{id}/terminal:bind", b.authorized(b.terminalBind))
+		return
+	}
 	mux.HandleFunc("GET /v1/sessions/{id}/terminal/{terminal}/output", b.authorized(b.terminalOutput))
 	mux.HandleFunc("POST /v1/sessions/{id}/terminal/{terminal}/input", b.authorized(b.idempotent(96<<10, b.terminalInput)))
 	mux.HandleFunc("POST /v1/sessions/{id}/terminal/{terminal}/resize", b.authorized(b.idempotent(4<<10, b.terminalResize)))
 	mux.HandleFunc("PATCH /v1/sessions/{id}/terminal/{terminal}/title", b.authorized(b.idempotent(4<<10, b.terminalRename)))
 	mux.HandleFunc("DELETE /v1/sessions/{id}/terminal/{terminal}", b.authorized(b.idempotent(4<<10, b.terminalClose)))
+}
+
+func (b *bridgeServer) terminalBind(w http.ResponseWriter, r *http.Request) {
+	var request *struct{}
+	err := decodeJSONBody(w, r, 4<<10, &request)
+	if !errors.Is(err, io.EOF) && (err != nil || request == nil) {
+		b.terminalError(w, desktopbridge.ErrTerminalInput)
+		return
+	}
+	binder, ok := b.runtimes.(interface {
+		BindTerminal(string) (desktopbridge.TerminalEndpoint, error)
+	})
+	if !ok {
+		b.terminalError(w, desktopbridge.ErrTerminalUnavailable)
+		return
+	}
+	endpoint, err := binder.BindTerminal(r.PathValue("id"))
+	if err != nil {
+		b.terminalError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, terminalBindResponse{desktopbridge.ProtocolVersion, endpoint})
 }
 
 func (b *bridgeServer) terminalWorkspace(w http.ResponseWriter, r *http.Request) {

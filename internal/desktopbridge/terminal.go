@@ -39,6 +39,14 @@ type TerminalWorkspaceView struct {
 	Shells    []TerminalShellView   `json:"shells"`
 }
 
+// TerminalEndpoint is an owner-scoped capability for the native terminal host.
+// Keep it out of session snapshots and renderer responses.
+type TerminalEndpoint struct {
+	Path  string `json:"path"`
+	Epoch uint64 `json:"epoch"`
+	Token string `json:"token"`
+}
+
 // Data is base64, preserving binary/escape bytes and split UTF-8 sequences.
 // Offsets count raw bytes, not JSON/base64 characters. A gap requires snapshot
 // replacement; terminal data is never part of History or a provider prompt.
@@ -115,6 +123,24 @@ func (m *RuntimeManager) TerminalWorkspace(sessionID string) (TerminalWorkspaceV
 		return TerminalWorkspaceView{}, stale
 	}
 	return view, err
+}
+
+func (m *RuntimeManager) BindTerminal(sessionID string) (TerminalEndpoint, error) {
+	owner, err := m.terminalOwner(sessionID)
+	if err != nil {
+		return TerminalEndpoint{}, err
+	}
+	provider, ok := owner.provider.(interface {
+		BindTerminal() (TerminalEndpoint, error)
+	})
+	if !ok {
+		return TerminalEndpoint{}, ErrTerminalUnavailable
+	}
+	endpoint, err := provider.BindTerminal()
+	if stale := m.terminalStillOwned(sessionID, owner); stale != nil {
+		return TerminalEndpoint{}, stale
+	}
+	return endpoint, err
 }
 
 func (m *RuntimeManager) CreateTerminal(ctx context.Context, sessionID, path, shellID string) (TerminalSessionView, error) {
