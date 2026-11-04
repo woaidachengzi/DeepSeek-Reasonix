@@ -4,7 +4,6 @@ import (
 	"context"
 
 	"reasonix/internal/agent"
-	"reasonix/internal/store"
 )
 
 func sourceProjectionUnchanged(queryErr error, oldContent, content, oldMeta, meta, oldDigest, digest string) bool {
@@ -16,14 +15,11 @@ func (c *Catalog) tryAppendPath(ctx context.Context, root Root, path string, gen
 	if appendFrom != oldMessageCount || revision != oldRevision+1 {
 		return false, nil
 	}
-	index, err := agent.LoadSessionDisplayIndex(store.SessionDisplayIndex(path))
-	if err != nil || !index.RevisionKnown || index.Revision != revision || index.ContentDigest != digest || index.MessageCount < appendFrom {
+	tail, err := agent.LoadSessionDisplayMessageTail(path, appendFrom, revision, digest)
+	if err != nil {
 		return false, nil
 	}
-	tail, checkedIndex, err := agent.LoadSessionDisplayMessageRange(path, appendFrom, index.MessageCount)
-	if err != nil || checkedIndex.ContentDigest != digest || checkedIndex.Revision != revision {
-		return false, nil
-	}
+	messageCount := appendFrom + len(tail)
 	meta, _, _ := agent.LoadBranchMeta(path)
 	lastActivity := max(int64(0), agent.SessionContentModTime(path).UnixMilli())
 	tx, err := c.db.BeginTx(ctx, nil)
@@ -35,7 +31,7 @@ func (c *Catalog) tryAppendPath(ctx context.Context, root Root, path string, gen
 		topic_title=?,preview=?,created_at=?,last_activity_at=?,health='ok',missing_since=0,
 		seen_generation=CASE WHEN ?>0 THEN ? ELSE seen_generation END,last_error=''
 		WHERE path=? AND content_revision=? AND indexed_message_count=?`, root.Path, root.Source, root.Scope, root.WorkspaceRoot,
-		revision, digest, contentFingerprint, metaFingerprint, index.MessageCount, index.MessageCount, meta.CustomTitle, meta.TopicID,
+		revision, digest, contentFingerprint, metaFingerprint, messageCount, messageCount, meta.CustomTitle, meta.TopicID,
 		meta.TopicTitle, meta.Preview, meta.CreatedAt.UnixMilli(), lastActivity, generation, generation, path, oldRevision, oldMessageCount)
 	if err != nil {
 		_ = tx.Rollback()

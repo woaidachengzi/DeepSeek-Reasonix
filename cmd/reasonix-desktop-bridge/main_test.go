@@ -946,8 +946,9 @@ func TestWriteSSEEncodesVersionedBridgeEventEnvelope(t *testing.T) {
 		Payload:         json.RawMessage(`{"kind":"turn_done","status":"failed","err":"provider unavailable"}`),
 	}
 	var frame strings.Builder
-	if !writeSSE(&frame, item) {
-		t.Fatal("writeSSE returned false")
+	writer := eventSSEWriter{output: &frame}
+	if !writer.write(item) {
+		t.Fatal("SSE write failed")
 	}
 
 	var data string
@@ -969,6 +970,42 @@ func TestWriteSSEEncodesVersionedBridgeEventEnvelope(t *testing.T) {
 	}
 	if string(got.Payload) != string(item.Payload) {
 		t.Fatalf("payload = %s, want %s", got.Payload, item.Payload)
+	}
+}
+
+func TestEventSSEWriterReusesBoundedFrameWithoutChangingWire(t *testing.T) {
+	item := desktopbridge.Event{
+		ProtocolVersion: desktopbridge.ProtocolVersion,
+		Sequence:        ^uint64(0),
+		EventKind:       "text",
+		SessionID:       "tab-1",
+		TabID:           "pinned",
+		Payload:         json.RawMessage(` { "text": "<>&\n\t\"'雪" } `),
+	}
+	data, err := json.Marshal(item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := fmt.Sprintf("id: %d\nevent: %s\ndata: %s\n\n", item.Sequence, item.EventKind, data)
+	var output strings.Builder
+	writer := eventSSEWriter{output: &output}
+	if !writer.write(item) || output.String() != expected {
+		t.Fatalf("wire changed: got %q, want %q", output.String(), expected)
+	}
+	invalid := item
+	invalid.Payload = json.RawMessage(`{"broken":`)
+	if writer.write(invalid) || output.String() != expected {
+		t.Fatal("invalid JSON must not publish a partial SSE frame")
+	}
+	large := item
+	large.Payload = json.RawMessage(`{"text":"` + strings.Repeat("x", 2*maxRetainedEventSSEBytes) + `"}`)
+	writer.output = io.Discard
+	if !writer.write(large) || writer.frame.Cap() > maxRetainedEventSSEBytes {
+		t.Fatal("large event failed or its frame buffer was retained")
+	}
+	writer.output = &output
+	if !writer.write(item) || output.String() != expected+expected {
+		t.Fatal("writer did not recover the exact framing after dropping a large buffer")
 	}
 }
 

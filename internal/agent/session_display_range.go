@@ -89,35 +89,54 @@ func LoadSessionDisplayMessageRange(path string, start, end int) ([]provider.Mes
 	if err != nil {
 		return nil, nil, err
 	}
+	messages, err := loadSessionDisplayMessageRange(path, index, start, end)
+	return messages, index, err
+}
+
+// LoadSessionDisplayMessageTail reads from start to the end of the display
+// index. The expected revision and digest come from the content ledger. One
+// verified index provides both the end position and the byte ranges.
+func LoadSessionDisplayMessageTail(path string, start int, revision int64, digest string) ([]provider.Message, error) {
+	index, err := LoadSessionDisplayIndex(store.SessionDisplayIndex(path))
+	if err != nil {
+		return nil, err
+	}
+	if !index.RevisionKnown || index.Revision != revision || index.ContentDigest != digest {
+		return nil, fmt.Errorf("session display index does not match content identity")
+	}
+	return loadSessionDisplayMessageRange(path, index, start, index.MessageCount)
+}
+
+func loadSessionDisplayMessageRange(path string, index *SessionDisplayIndex, start, end int) ([]provider.Message, error) {
 	if start < 0 || end < start || end > index.MessageCount {
-		return nil, index, fmt.Errorf("invalid display message range [%d,%d)", start, end)
+		return nil, fmt.Errorf("invalid display message range [%d,%d)", start, end)
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, index, err
+		return nil, err
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return nil, index, err
+		return nil, err
 	}
 	if info.Size() != index.TranscriptSize {
-		return nil, index, fmt.Errorf("display index transcript size changed")
+		return nil, fmt.Errorf("display index transcript size changed")
 	}
 	out := make([]provider.Message, 0, end-start)
 	for _, entry := range index.Entries[start:end] {
 		line := make([]byte, entry.Length)
 		if _, err := f.ReadAt(line, entry.Offset); err != nil && err != io.EOF {
-			return nil, index, err
+			return nil, err
 		}
 		if len(line) == 0 || line[len(line)-1] != '\n' {
-			return nil, index, fmt.Errorf("display message %d is not newline terminated", entry.Index)
+			return nil, fmt.Errorf("display message %d is not newline terminated", entry.Index)
 		}
 		var message provider.Message
 		if err := json.Unmarshal(line[:len(line)-1], &message); err != nil {
-			return nil, index, fmt.Errorf("decode display message %d: %w", entry.Index, err)
+			return nil, fmt.Errorf("decode display message %d: %w", entry.Index, err)
 		}
 		out = append(out, message)
 	}
-	return out, index, nil
+	return out, nil
 }

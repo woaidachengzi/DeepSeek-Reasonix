@@ -45,6 +45,7 @@
     lastWheelAt: Number.NEGATIVE_INFINITY,
     wheelDelta: 0,
     wheelInsideTranscript: 0,
+    trustedWheelInsideTranscript: 0,
     wheelMaxDelta: 0,
     programmaticReaderWrites: 0,
     staleGenerationWrites: 0,
@@ -110,7 +111,10 @@
     state.lastWheelAt = performance.now();
     state.wheelEvents += 1;
     state.wheelDelta += event.deltaY;
-    if (event.target instanceof Node && state.transcript?.contains(event.target)) state.wheelInsideTranscript += 1;
+    if (event.target instanceof Node && state.transcript?.contains(event.target)) {
+      state.wheelInsideTranscript += 1;
+      if (event.isTrusted) state.trustedWheelInsideTranscript += 1;
+    }
     state.wheelMaxDelta = Math.max(state.wheelMaxDelta, Math.abs(event.deltaY));
   }, { capture: true, passive: true });
 
@@ -683,6 +687,7 @@
     state.wheelEvents = 0;
     state.wheelDelta = 0;
     state.wheelInsideTranscript = 0;
+    state.trustedWheelInsideTranscript = 0;
     state.wheelMaxDelta = 0;
     state.programmaticReaderWrites = 0;
     state.staleGenerationWrites = 0;
@@ -807,7 +812,7 @@
     return result;
   };
 
-  const finishMicro = () => {
+  const finishMicro = (requireTrustedInput = false) => {
     window.clearInterval(state.growthTimer);
     state.active = false;
     const element = state.transcript;
@@ -818,6 +823,7 @@
       type: "result",
       timings: timingMetrics(),
       passed: state.wheelEvents > 0 && frames.length > 0
+        && (!requireTrustedInput || (state.trustedWheelInsideTranscript > 0 && document.hasFocus()))
         && (frames.at(-1)?.top ?? 0) > (frames[0]?.top ?? 0) + 1
         && blankFrames.length === 0
         && frames.every(frame => frame.mountedCount <= 40)
@@ -835,15 +841,31 @@
       maxScrollHeight: heights.length > 0 ? Math.max(...heights) : element?.scrollHeight ?? 0,
       finalScrollHeight: element?.scrollHeight ?? heights.at(-1) ?? 0,
       blankFrames: blankFrames.length,
+      maxMounted: Math.max(0, ...frames.map(frame => frame.mountedCount)),
+      programmaticReaderWrites: state.programmaticReaderWrites,
+      staleGenerationWrites: state.staleGenerationWrites,
       mountedCoverage: frames.length > 0 ? (frames.length - blankFrames.length) / frames.length : 0,
       finalBottomDistance: element instanceof HTMLElement ? tailDistance(element) : 0,
       finalMode: element?.dataset.scrollMode ?? "missing",
       deliveredNativeEvents: state.wheelEvents,
+      trustedWheelInsideTranscript: state.trustedWheelInsideTranscript,
       mode: element?.dataset.scrollMode ?? "missing",
       occupied: blankFrames.length === 0,
     };
     post(result);
     return result;
+  };
+
+  const finishAfterManualWheel = async () => {
+    try {
+      await waitFor(() => state.trustedWheelInsideTranscript > 0
+        && (state.frames.at(-1)?.top ?? 0) > (state.frames[0]?.top ?? 0) + 1
+        && performance.now() - state.lastWheelAt >= 750, 45000);
+    } catch {
+      // Time out with the ordinary failed acceptance report. Empty input is
+      // never counted as a successful scroll just because frames were drawn.
+    }
+    return finishMicro(true);
   };
 
   const reportTail = () => {
@@ -855,7 +877,7 @@
     });
   };
 
-  window.__reasonixNativeTranscriptSmoke = { start, finish, finishMicro, finishComposer, reportTail };
+  window.__reasonixNativeTranscriptSmoke = { start, finish, finishMicro, finishAfterManualWheel, finishComposer, reportTail };
   start().catch((error) => {
     const message = String(error?.message ?? error);
     post({ type: "error", message: `${message} (${state.phase})`, phase: state.phase });

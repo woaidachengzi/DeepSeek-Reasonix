@@ -66,8 +66,9 @@ func main() {
 	flag.Parse()
 	if runtime.GOOS == "darwin" &&
 		os.Getenv("REASONIX_NATIVE_SMOKE_ISOLATED_CI") != "1" &&
-		os.Getenv("REASONIX_ALLOW_FOREGROUND_NATIVE_INPUT") != "1" {
-		fmt.Println("native transcript smoke unavailable: set REASONIX_ALLOW_FOREGROUND_NATIVE_INPUT=1 for the bounded 2s local micro-test; full native input runs only with REASONIX_NATIVE_SMOKE_ISOLATED_CI=1")
+		os.Getenv("REASONIX_ALLOW_FOREGROUND_NATIVE_INPUT") != "1" &&
+		os.Getenv("REASONIX_NATIVE_SMOKE_MANUAL_WHEEL") != "1" {
+		fmt.Println("native transcript smoke unavailable: set REASONIX_NATIVE_SMOKE_MANUAL_WHEEL=1 to scroll the fixture yourself, or REASONIX_ALLOW_FOREGROUND_NATIVE_INPUT=1 for the bounded 2s local micro-test; full native input runs only in isolated CI")
 		return
 	}
 	smokeResultPath = *resultPath

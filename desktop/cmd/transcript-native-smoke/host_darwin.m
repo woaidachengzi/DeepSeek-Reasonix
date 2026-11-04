@@ -4,6 +4,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <WebKit/WebKit.h>
 #include <string.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
 #include <unistd.h>
@@ -24,6 +25,7 @@ static const int32_t ReasonixFinishWheelDelta = -1440;
 @property(nonatomic) BOOL directWheelFallback;
 @property(nonatomic) BOOL isolatedCI;
 @property(nonatomic) BOOL localMicro;
+@property(nonatomic) BOOL manualWheel;
 @property(nonatomic) BOOL loaded;
 @property(nonatomic) BOOL ready;
 @property(nonatomic) BOOL done;
@@ -96,7 +98,8 @@ static const int32_t ReasonixFinishWheelDelta = -1440;
 
 - (void)scheduleInteractionWatchdog {
   if (self.localMicro) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+    const int64_t seconds = self.manualWheel ? 50 : 10;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, seconds * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
       if (!self.done) [self finishTimeoutWithPrefix:@"WKWebView local native-input micro-test timed out"];
     });
     return;
@@ -161,6 +164,16 @@ static const int32_t ReasonixFinishWheelDelta = -1440;
     self.transcriptPoint = NSMakePoint(x, self.webView.isFlipped ? y : NSHeight(self.webView.bounds) - y);
     [self.window makeFirstResponder:self.webView];
     [self ensureInteractionFocus];
+    if (self.manualWheel) {
+      self.window.title = @"Reasonix 滚动验收：请在对话区向下滚动";
+      [self.window orderFrontRegardless];
+      fputs("Reasonix native scroll ready\n", stdout);
+      fflush(stdout);
+      // Never synthesize or redirect input in the manual run. The shared
+      // contract requires a trusted wheel event inside the transcript.
+      [self.webView evaluateJavaScript:@"void window.__reasonixNativeTranscriptSmoke.finishAfterManualWheel()" completionHandler:nil];
+      return;
+    }
     // The contract waits for settled block-window geometry before posting ready.
     // Re-establish native focus at that boundary instead of relying on the
     // workflow's earlier best-effort app activation.
@@ -184,7 +197,7 @@ static const int32_t ReasonixFinishWheelDelta = -1440;
 }
 
 - (void)dispatchWheelDelta:(int32_t)delta atViewPoint:(NSPoint)viewPoint {
-  [self ensureInteractionFocus];
+  if (!self.localMicro) [self ensureInteractionFocus];
   // Keep the event on AppKit's NSEvent queue so WKWebView receives both the
   // DOM wheel delivery and its native default scrolling action. Posting the
   // backing CGEvent directly to the process can deliver JavaScript wheel
@@ -291,6 +304,10 @@ static const int32_t ReasonixFinishWheelDelta = -1440;
 - (void)sendWheel:(NSTimer *)timer {
   // Sustain small high-resolution trackpad deltas without outrunning
   // the block mount window on a loaded hosted WebView.
+  if (self.localMicro && (!NSApp.isActive || !self.window.isKeyWindow)) {
+    [self finishWithResult:@"{\"type\":\"error\",\"message\":\"local native input stopped after fixture lost focus\"}"];
+    return;
+  }
   const NSInteger totalTicks = self.localMicro ? 40 : 1200;
   if (self.wheelTick >= totalTicks) {
     [timer invalidate];
@@ -317,7 +334,9 @@ static const int32_t ReasonixFinishWheelDelta = -1440;
   }
   [self dispatchWheelDelta:-24];
   self.wheelTick += 1;
-  if (self.wheelTick == 50) [self probeQueuedWheelDelivery];
+  // The 40-tick micro test never reached the sustained workload's probe.
+  // Leave enough ticks for its own-window responder fallback to make progress.
+  if (self.wheelTick == (self.localMicro ? 8 : 50)) [self probeQueuedWheelDelivery];
 }
 
 @end
@@ -336,6 +355,9 @@ char *reasonix_transcript_smoke_darwin(const char *url, const char *script) {
     host.isolatedCI = getenv("REASONIX_NATIVE_SMOKE_ISOLATED_CI") != NULL
       && strcmp(getenv("REASONIX_NATIVE_SMOKE_ISOLATED_CI"), "1") == 0;
     host.localMicro = !host.isolatedCI;
+    if (host.localMicro) configuration.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
+    host.manualWheel = host.localMicro && getenv("REASONIX_NATIVE_SMOKE_MANUAL_WHEEL") != NULL
+      && strcmp(getenv("REASONIX_NATIVE_SMOKE_MANUAL_WHEEL"), "1") == 0;
     [contentController addScriptMessageHandler:host name:@"reasonixNativeSmoke"];
     configuration.userContentController = contentController;
     host.script = [NSString stringWithUTF8String:script];
@@ -348,9 +370,9 @@ char *reasonix_transcript_smoke_darwin(const char *url, const char *script) {
     host.window.contentView = host.webView;
     host.window.level = host.isolatedCI ? CGWindowLevelForKey(kCGScreenSaverWindowLevelKey) : NSNormalWindowLevel;
     host.window.canHide = !host.isolatedCI;
-    host.window.hidesOnDeactivate = !host.isolatedCI;
+    host.window.hidesOnDeactivate = !host.isolatedCI && !host.manualWheel;
     [host.window center];
-    if (host.isolatedCI) {
+    if (host.isolatedCI || host.manualWheel) {
       [host.window makeKeyAndOrderFront:nil];
       [host.window orderFrontRegardless];
       [NSApp activate];

@@ -656,8 +656,9 @@ func (b *bridgeServer) eventsHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
+	writer := eventSSEWriter{output: w}
 	for _, item := range replay {
-		if !writeSSE(w, item) {
+		if !writer.write(item) {
 			return
 		}
 	}
@@ -667,7 +668,7 @@ func (b *bridgeServer) eventsHandler(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case item := <-live:
-			if !writeSSE(w, item) {
+			if !writer.write(item) {
 				return
 			}
 			flusher.Flush()
@@ -682,16 +683,41 @@ func parseAfterSequence(raw string) (uint64, error) {
 	return strconv.ParseUint(raw, 10, 64)
 }
 
-func writeSSE(w io.Writer, item desktopbridge.Event) bool {
+// Reuse one frame buffer per HTTP subscription. An exceptional body must
+// not pin its full size for the remainder of a long-lived connection.
+const maxRetainedEventSSEBytes = 128 << 10
+
+type eventSSEWriter struct {
+	output  io.Writer
+	frame   bytes.Buffer
+	encoder *json.Encoder
+}
+
+func (w *eventSSEWriter) write(item desktopbridge.Event) bool {
 	// The Tauri host consumes the versioned bridge envelope from each data
 	// frame. Keeping only Payload here loses session, kind, sequence, and
 	// protocol metadata, so the host cannot deserialize or deliver the event.
-	data, err := json.Marshal(item)
-	if err != nil {
+	w.frame.Reset()
+	w.frame.WriteString("id: ")
+	var sequence [20]byte // Maximum decimal length of uint64.
+	w.frame.Write(strconv.AppendUint(sequence[:0], item.Sequence, 10))
+	w.frame.WriteString("\nevent: ")
+	w.frame.WriteString(item.EventKind)
+	w.frame.WriteString("\ndata: ")
+	if w.encoder == nil {
+		w.encoder = json.NewEncoder(&w.frame)
+	}
+	if err := w.encoder.Encode(item); err != nil {
+		w.frame = bytes.Buffer{}
 		return false
 	}
-	_, err = fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", item.Sequence, item.EventKind, data)
-	return err == nil
+	w.frame.WriteByte('\n') // Encode writes the data-line newline.
+	n, err := w.output.Write(w.frame.Bytes())
+	complete := n == w.frame.Len() && err == nil
+	if w.frame.Cap() > maxRetainedEventSSEBytes {
+		w.frame = bytes.Buffer{}
+	}
+	return complete
 }
 
 func (b *bridgeServer) sessionCommand(w http.ResponseWriter, r *http.Request) {

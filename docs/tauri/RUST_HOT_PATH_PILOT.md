@@ -905,6 +905,24 @@ tests passed.
 go test ./internal/historycatalog -run '^$' -bench '^BenchmarkWarmSearchTenThousandSources$' -benchmem -count=5
 ```
 
+An incremental catalog update now reads and validates the display index once
+to get both the tail boundary and its byte ranges. Revision, digest and
+transcript size must still match before the tail can enter SQLite. A regression
+with a matching revision and size but a stale digest verifies that the catalog
+rejects the fast path and rebuilds from the original records.
+
+The real catalog append path on Apple M4, with SQLite and synthetic history,
+measured 0.268 → 0.188 ms at 100 messages and 8.423 → 4.511 ms at 10,000
+messages (medians of five alternating rounds, 30 operations per round,
+`GOMAXPROCS=4`). The long case dropped from 8.21 to 4.11 MB of cumulative
+allocation per append. This measures an append of one message, excluding
+transcript persistence, initial index creation and startup.
+
+```sh
+GOMAXPROCS=4 go test ./internal/historycatalog -run '^$' \
+  -bench '^BenchmarkAppendDisplayTail$' -benchmem -benchtime=30x -count=1
+```
+
 The model-visible projection already supplies its own message slice. Context
 preparation now passes that slice through instead of copying every message
 slot again. Nested values are still read-only. The snapshot regression mutates
@@ -939,8 +957,76 @@ Long Tasks entries across all five runs were 12 → 14. These figures include
 fixture setup and probe work. The Chrome reduction in script and layout cost
 does not establish that long frames fell or that WKWebView paint got faster.
 
-The cross-process event path keeps the current cursor and delivery behavior.
-The previous split benchmarks do not establish a remaining bottleneck in
-native Tauri emission or WebView handling. The separate Cua QA app now has an
-opt-in observe-to-click latency mode for its own window; this change was built
-and checked without granting permissions or taking live samples.
+For local macOS wheel validation, serve a built frontend on loopback and run
+the native fixture in manual mode from `desktop/`. When the window displays
+the ready title, scroll down inside the transcript. It waits up to 45 seconds
+and only passes after trusted wheel input, forward motion, and the mount and
+coverage checks. It does not synthesize input in this mode.
+
+```sh
+# From the repository root, in separate terminals:
+pnpm --dir desktop/frontend exec vite preview --host 127.0.0.1 --port 4173 --strictPort
+cd desktop
+REASONIX_NATIVE_SMOKE_MANUAL_WHEEL=1 go run -tags reasonix_transcript_smoke \
+  ./cmd/transcript-native-smoke -result-file /tmp/reasonix-native-wheel.json
+```
+
+The isolated app-bundle runs rendered 1,960 rows with at most 40 mounted
+blocks. In the second run, the native automation connection timed out. Neither
+run received trusted wheel input, and the offset stayed at 24 px. These were
+failed acceptance runs, not scroll benchmarks.
+
+## Follow-up: Go SSE framing and native event delivery
+
+The bridge now reuses a frame buffer per SSE subscription and drops buffers
+larger than 128 KiB. The regression compares the full encoded bytes against
+the original writer, including escaping and the largest sequence number.
+Replay order, flush timing and cursor handling are unchanged.
+
+Five single-CPU Go runs on Apple M4 measured a 32 B payload at 464 → 349 ns
+and a 64 KiB payload at 47.0 → 26.1 µs. Cumulative Go allocation for the latter
+dropped from about 144 KiB to 202 B per frame. These are encoding measurements,
+not process memory or UI latency.
+
+```sh
+python3 tools/tauri/bench-event-delivery.py --help
+```
+
+The native harness passes synthetic events through the Go sidecar SSE handler,
+Rust cursor and Tauri event plugin to a real WKWebView listener. All 920 frames
+in the baseline and buffered runs arrived in order, with identical byte counts
+for each workload. Some first callbacks took 49–61 ms after Rust emission on
+coarse wall-clock timestamps, while adjacent WebView callbacks were 0–2 ms.
+The timestamps do not isolate one-way IPC latency, and the fixture excludes
+React and model I/O. The native run does not establish an end-to-end gain.
+
+A follow-up varied listener registration and startup, with an optional
+marker queued on the same native main-thread route immediately after the
+first dispatch. All 2,304 burst events from the 24 follow-up samples arrived
+in order. With only the event listener, five of six cold samples registered
+in 1–2 ms and waited 50–68 ms for the first JavaScript receipt. With the two
+production-style listeners, all six samples waited 48–55 ms for the second
+registration and then received the first event in 0–1 ms. Across the two arms,
+the interval from DOM ready to first event on the WebView's own clock was
+53–71 ms and 51–57 ms respectively. In the slow single-listener samples with
+the extra marker, the host executed it within 0.023 ms. That rules out a long
+wait before that native queue checkpoint in those samples; it does not isolate
+the remaining WebKit and JavaScript scheduling. No production startup or event
+protocol change was made from this experiment.
+
+```sh
+python3 tools/tauri/bench-event-delivery.py --output /tmp/reasonix-event-listener-run \
+  --workload burst --phase single --phase early --main-thread-marker both --rounds 3
+```
+
+## Follow-up: model waiting and Cua permissions
+
+The [model timing trace](MODEL_REQUEST_TIMING.md) attributes local request
+preparation, HTTP transport, retry waits, and first meaningful output across
+three adapters. Local HTTP fixtures cover the stages; there are no live model
+samples from this round.
+
+The separate Cua QA app has an opt-in observe-to-click latency mode for its
+own window. The packaged preflight detected missing accessibility, screen
+recording, and input posting access. No live capture, recognition or click
+latency was measured.
