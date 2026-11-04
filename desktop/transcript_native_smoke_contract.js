@@ -43,10 +43,13 @@
     writes: [],
     wheelEvents: 0,
     lastWheelAt: Number.NEGATIVE_INFINITY,
+    lastTranscriptWheel: null,
+    lastHandoffWheel: null,
     wheelDelta: 0,
     wheelInsideTranscript: 0,
     trustedWheelInsideTranscript: 0,
     wheelMaxDelta: 0,
+    wheelHandoffWrites: 0,
     programmaticReaderWrites: 0,
     staleGenerationWrites: 0,
     reachableTailResidual: 0,
@@ -72,7 +75,17 @@
     const accepted = !write.rejectedReason && (write.outcome === "accepted" || write.outcome === "native-clamp");
     const surfaceGeneration = Number.parseInt(state.transcript?.dataset.transcriptGeneration ?? "0", 10);
     if (accepted && state.active && performance.now() - state.lastWheelAt <= 250) {
-      state.programmaticReaderWrites += 1;
+      // Nested overflow hands off a cancelled wheel through the same writer.
+      // Allow only one accepted handoff per event. Geometry and navigation
+      // writers still fail the reader invariant during a wheel gesture.
+      const wheel = state.lastTranscriptWheel;
+      if (write.owner === "nested-scroll" && wheel?.isTrusted && wheel.defaultPrevented
+        && wheel.currentTarget === state.transcript && wheel !== state.lastHandoffWheel) {
+        state.lastHandoffWheel = wheel;
+        state.wheelHandoffWrites += 1;
+      } else {
+        state.programmaticReaderWrites += 1;
+      }
     }
     if (accepted && Number.isFinite(surfaceGeneration) && surfaceGeneration > 0 && write.generation !== surfaceGeneration) {
       state.staleGenerationWrites += 1;
@@ -111,7 +124,9 @@
     state.lastWheelAt = performance.now();
     state.wheelEvents += 1;
     state.wheelDelta += event.deltaY;
+    state.lastTranscriptWheel = null;
     if (event.target instanceof Node && state.transcript?.contains(event.target)) {
+      state.lastTranscriptWheel = event;
       state.wheelInsideTranscript += 1;
       if (event.isTrusted) state.trustedWheelInsideTranscript += 1;
     }
@@ -682,6 +697,8 @@
     requestAnimationFrame(sampleFrameTime);
     state.active = true;
     state.lastWheelAt = Number.NEGATIVE_INFINITY;
+    state.lastTranscriptWheel = null;
+    state.lastHandoffWheel = null;
     state.growthTicks = 0;
     state.growthSurface = growthSurface;
     state.wheelEvents = 0;
@@ -689,6 +706,7 @@
     state.wheelInsideTranscript = 0;
     state.trustedWheelInsideTranscript = 0;
     state.wheelMaxDelta = 0;
+    state.wheelHandoffWrites = 0;
     state.programmaticReaderWrites = 0;
     state.staleGenerationWrites = 0;
     state.phase = "ready";
@@ -794,6 +812,7 @@
       wheelDelta: state.wheelDelta,
       wheelInsideTranscript: state.wheelInsideTranscript,
       wheelMaxDelta: state.wheelMaxDelta,
+      wheelHandoffWrites: state.wheelHandoffWrites,
       programmaticReaderWrites: state.programmaticReaderWrites,
       staleGenerationWrites: state.staleGenerationWrites,
       paddingBottom: element instanceof HTMLElement ? Number.parseFloat(getComputedStyle(element).paddingBottom) : null,
@@ -842,6 +861,7 @@
       finalScrollHeight: element?.scrollHeight ?? heights.at(-1) ?? 0,
       blankFrames: blankFrames.length,
       maxMounted: Math.max(0, ...frames.map(frame => frame.mountedCount)),
+      wheelHandoffWrites: state.wheelHandoffWrites,
       programmaticReaderWrites: state.programmaticReaderWrites,
       staleGenerationWrites: state.staleGenerationWrites,
       mountedCoverage: frames.length > 0 ? (frames.length - blankFrames.length) / frames.length : 0,
@@ -851,6 +871,7 @@
       trustedWheelInsideTranscript: state.trustedWheelInsideTranscript,
       mode: element?.dataset.scrollMode ?? "missing",
       occupied: blankFrames.length === 0,
+      writes: state.writes.slice(-20),
     };
     post(result);
     return result;

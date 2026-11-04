@@ -1005,10 +1005,18 @@ REASONIX_NATIVE_SMOKE_MANUAL_WHEEL=1 go run -tags reasonix_transcript_smoke \
   ./cmd/transcript-native-smoke -result-file /tmp/reasonix-native-wheel.json
 ```
 
-The isolated app-bundle runs rendered 1,960 rows with at most 40 mounted
-blocks. The latest manual window reported focus, full coverage and 2,699
-sampled frames, but received zero trusted wheel events and the offset stayed
-at 24 px. This is a failed input acceptance, not a scroll benchmark.
+One manual run received 40 trusted wheel events. The viewport moved from
+24 to 8,846 px, with full coverage across 330 sampled frames and a maximum
+of 40 mounted blocks. The run failed the strict write check. The earlier
+probe recorded 37 accepted writes near wheel events without identifying the
+source. The probe now reports a separate count for one synchronous
+`nested-scroll` handoff per trusted, cancelled wheel and continues to reject
+other reader writes and stale generations. The updated probe passed on macOS
+with 35 trusted wheel events, including two synchronous handoffs and zero
+prohibited or stale writes. The viewport moved from 24 to 7,677 px with zero
+blank viewports in 182 samples and at most 40 mounted blocks. This single
+manual run checks interaction correctness on the fixture. The frame sampling
+intervals include probe work and do not isolate paint.
 
 ## Follow-up: Go SSE framing and native event delivery
 
@@ -1071,7 +1079,32 @@ three adapters. It separates decode from the agent's first publication.
 The actual CLI and Preview bridge verified both boundaries against loopback
 fixtures. These checks exclude WebView paint and live provider latency.
 
-The separate Cua QA app has an opt-in observe-to-click latency mode for its
-own window. The packaged preflight detected missing accessibility, screen
-recording, and input posting access. No live capture, recognition or click
-latency was measured.
+The [local Cua diagnostic](../../desktop/cua-runtime/README.md#local-macos-latency-diagnostic)
+passed five foreground samples after one warm observation. The signed QA
+bundle used the pinned driver 0.38.0 and operated on its own native window.
+Each sample verified a new PNG capture, a unique accessibility button with a
+valid image position, and exactly one increment of the fixture button counter.
+The first launch stopped at the foreground check before clicking. The next
+launch ran with the QA window in front. The scoped Accessibility and Screen
+Recording grants were removed after testing, and preflight confirmed that
+all three access checks returned false.
+
+| Measured phase | Median | Maximum |
+| --- | ---: | ---: |
+| Observe to verified click | 632.1 ms | 691.9 ms |
+| Observation worker and pipe | 130.2 ms | 171.1 ms |
+| Observation reply JSON decode | 0.360 ms | 0.414 ms |
+| PNG metadata validation | 0.163 ms | 0.299 ms |
+| Fixture accessibility label lookup | 0.059 ms | 0.080 ms |
+| Click request to fixture callback | 149.1 ms | 155.9 ms |
+| Click worker and pipe | 500.6 ms | 518.8 ms |
+
+The click callback and worker wait overlap. The SDK foreground coordinate
+path retains up to 300 ms of synchronous window-change reporting after
+delivery. It also includes platform input pacing and local checks. Keep
+foreground reporting so a returned click can include an opened menu, dialog,
+or window before the next action. Background mode already uses the SDK's
+detached reporting path. This series provides a baseline for the foreground
+path on one native fixture. The separate offline comparison measures reply
+and thumbnail optimizations. The fixture covers local accessibility
+recognition and leaves general OCR and other applications outside its scope.
