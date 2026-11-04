@@ -253,13 +253,7 @@ fn cwd_matches(text: &str, cwd: &Path) -> bool {
 }
 
 #[cfg(windows)]
-fn cwd_matches(text: &str, cwd: &Path) -> bool {
-    text.lines()
-        .filter_map(|line| line.split_once("owned-cwd:").map(|(_, path)| path))
-        .filter_map(|path| path.split('\x1b').next())
-        .filter_map(|path| Path::new(path.trim()).canonicalize().ok())
-        .any(|path| path == cwd)
-}
+const WINDOWS_CWD_MARKER: &str = "reasonix-owned-terminal-cwd";
 
 fn colored_marker(text: &str) -> bool {
     #[cfg(unix)]
@@ -282,7 +276,6 @@ fn windows_shell_probe(app: &AppHandle, retained: bool) -> Result<(), String> {
         "if ((Get-Process -Id $parent).ProcessName -ne 'cmd') { exit 9 }\n",
     );
     const INITIAL: &str = concat!(
-        "Write-Output ('owned-cwd:'+(Get-Location).ProviderPath)\n",
         "if ($Host.UI.RawUI.WindowSize.Width -gt 0) { Write-Output ('owned-terminal:'+$parent) }\n",
         "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false)\n",
         "$color=[Console]::ForegroundColor\n",
@@ -290,10 +283,15 @@ fn windows_shell_probe(app: &AppHandle, retained: bool) -> Result<(), String> {
         "[Console]::WriteLine(('{0}{1}-output' -f [char]0x4e2d,[char]0x6587))\n",
         "[Console]::ForegroundColor=$color\n",
     );
+    // ConPTY can wrap long paths in the terminal stream. Check the marker
+    // from inside the shell and emit a short, unambiguous receipt instead.
+    let initial = format!(
+        "if (Test-Path -LiteralPath '.\\{WINDOWS_CWD_MARKER}' -PathType Leaf) {{ Write-Output 'owned-cwd:verified' }}\n{INITIAL}"
+    );
     let probe = if retained {
         "Write-Output ('retained-terminal:'+$parent)\n"
     } else {
-        INITIAL
+        &initial
     };
     let bytes: Vec<_> = START
         .encode_utf16()
@@ -358,7 +356,10 @@ fn owned_pid(
             .and_then(|suffix| suffix.split(|c: char| !c.is_ascii_digit()).next())
             .and_then(|pid| pid.parse::<u32>().ok())
             .filter(|pid| *pid > 1);
+        #[cfg(unix)]
         let cwd_seen = cwd_matches(&text, cwd);
+        #[cfg(windows)]
+        let cwd_seen = text.contains("owned-cwd:verified");
         let color_seen = colored_marker(&text);
         if let Some(pid) = tty {
             if cwd_seen && color_seen {
@@ -461,6 +462,9 @@ pub fn run(app: &AppHandle, directory: &Path) -> Result<(), String> {
         "terminal-workspace 中文"
     });
     std::fs::create_dir(&workspace).map_err(|_| "create private terminal workspace")?;
+    #[cfg(windows)]
+    std::fs::write(workspace.join(WINDOWS_CWD_MARKER), b"")
+        .map_err(|_| "create the private terminal workspace marker")?;
     let supervisor = app.state::<BridgeSupervisor>();
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     let backend = {
