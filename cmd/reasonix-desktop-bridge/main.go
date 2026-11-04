@@ -96,7 +96,7 @@ func main() {
 	flag.StringVar(&cfg.listen, "listen", "127.0.0.1:0", "loopback address to listen on")
 	flag.StringVar(&cfg.readyFile, "ready-file", "", "owner-only readiness file path")
 	flag.StringVar(&cfg.launchID, "launch-id", "", "opaque host-generated launch identifier")
-	flag.IntVar(&cfg.hostPID, "host-pid", 0, "macOS native parent process whose lifetime owns this bridge")
+	flag.IntVar(&cfg.hostPID, "host-pid", 0, "native parent process whose lifetime owns this bridge")
 	flag.Parse()
 	stopPipeGuard := nativeOutputPipeGuard(cfg.hostPID)
 	defer stopPipeGuard()

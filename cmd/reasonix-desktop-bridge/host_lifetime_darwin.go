@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -121,19 +120,6 @@ func nativeStartupBeforeHostCheck(cfg config, lease *startupLease) error {
 	cancel()
 	<-finished
 	return err
-}
-
-// Tauri owns the output pipe readers. After its death, shutdown logging must
-// return EPIPE rather than terminate this process before defers run. Notify
-// handles SIGPIPE in this Go process; unlike Ignore, it does not make an
-// ignored disposition survive exec into the core's shell/tool subprocesses.
-func nativeOutputPipeGuard(expected int) func() {
-	if expected <= 1 || os.Getppid() != expected {
-		return func() {}
-	}
-	notifications := make(chan os.Signal, 1)
-	signal.Notify(notifications, syscall.SIGPIPE)
-	return func() { signal.Stop(notifications) }
 }
 
 // The native host creates this private TempDir and would normally remove it

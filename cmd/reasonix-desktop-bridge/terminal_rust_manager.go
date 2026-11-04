@@ -75,10 +75,12 @@ type rustTerminalManager struct {
 	cmd       *exec.Cmd
 	input     *os.File
 
-	directSocket string
-	directMu     sync.Mutex
-	directEpoch  uint64
-	directToken  string
+	direct        bool
+	directSocket  string
+	directAddress string
+	directMu      sync.Mutex
+	directEpoch   uint64
+	directToken   string
 
 	gate     chan struct{}
 	nextID   uint64 // protected by gate
@@ -104,7 +106,7 @@ func newRustTerminalManager(root, sessionID string, events *desktopbridge.EventS
 }
 
 func startRustTerminalManager(root, sessionID string, events *desktopbridge.EventStream, worker string, direct bool) (*rustTerminalManager, error) {
-	if runtime.GOOS != "darwin" || strings.TrimSpace(sessionID) == "" || !filepath.IsAbs(worker) {
+	if !supportedRustTerminalManager(direct) || strings.TrimSpace(sessionID) == "" || !filepath.IsAbs(worker) {
 		return nil, desktopbridge.ErrTerminalUnavailable
 	}
 	policy, err := desktopterminal.NewLaunchPolicy(root)
@@ -112,10 +114,10 @@ func startRustTerminalManager(root, sessionID string, events *desktopbridge.Even
 		return nil, err
 	}
 	info, err := os.Lstat(worker)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
+	if err != nil || !validRustTerminalExecutable(worker, info.Mode()) {
 		return nil, desktopbridge.ErrTerminalUnavailable
 	}
-	childInput, input, err := os.Pipe()
+	childInput, input, err := rustManagerInputPipe()
 	if err != nil {
 		return nil, desktopbridge.ErrTerminalUnavailable
 	}
@@ -128,7 +130,9 @@ func startRustTerminalManager(root, sessionID string, events *desktopbridge.Even
 	defer childOutput.Close()
 	args := []string{"--manager"}
 	var directSocket string
-	if direct {
+	if direct && runtime.GOOS == "windows" {
+		args = []string{"--manager-direct-tcp"}
+	} else if direct {
 		dir, err := os.MkdirTemp("/tmp", "reasonix-terminal-")
 		if err != nil {
 			_ = input.Close()
@@ -147,15 +151,44 @@ func startRustTerminalManager(root, sessionID string, events *desktopbridge.Even
 		removeRustTerminalSocket(directSocket)
 		return nil, desktopbridge.ErrTerminalUnavailable
 	}
+	// Keep only the parent ends while probing readiness. An early child exit
+	// must reach the monitor without waiting for this constructor to return.
+	_ = childInput.Close()
+	_ = childOutput.Close()
 	m := &rustTerminalManager{
 		policy: policy, sessionID: sessionID, events: events, cmd: cmd, input: input,
+		direct:       direct,
 		directSocket: directSocket,
 		gate:         make(chan struct{}, 1), response: make(chan rustManagerFrame, 1),
 		stopping: make(chan struct{}), done: make(chan struct{}),
 	}
 	m.close = sync.OnceValue(m.shutdown)
 	go m.monitor(output)
+	if direct && runtime.GOOS == "windows" {
+		var endpoint struct {
+			Address string `json:"address"`
+		}
+		if err := m.call(rustManagerCommand{Op: "endpoint"}, &endpoint); err != nil || !validRustTerminalAddress(endpoint.Address) {
+			m.stop()
+			return nil, desktopbridge.ErrTerminalUnavailable
+		}
+		m.directAddress = endpoint.Address
+	}
 	return m, nil
+}
+
+func supportedRustTerminalManager(direct bool) bool {
+	return runtime.GOOS == "darwin" || direct && (runtime.GOOS == "linux" || runtime.GOOS == "windows")
+}
+
+func validRustTerminalExecutable(path string, mode os.FileMode) bool {
+	if !mode.IsRegular() {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(filepath.Base(path), rustTerminalWorkerName+".exe")
+	}
+	return mode.Perm()&0111 != 0
 }
 
 func (m *rustTerminalManager) MatchesOwner(root, sessionID string, events *desktopbridge.EventStream) bool {
@@ -210,7 +243,7 @@ func (m *rustTerminalManager) readFrames(output *os.File) bool {
 			}
 		case "output":
 			var output desktopbridge.TerminalOutputView
-			if m.directSocket != "" || !frame.isEvent() || !decodeRustManager(frame.Value, &output) ||
+			if m.direct || !frame.isEvent() || !decodeRustManager(frame.Value, &output) ||
 				!validRustManagerOutput(output, 8<<10) || output.Start == output.End {
 				return false
 			}
@@ -219,7 +252,7 @@ func (m *rustTerminalManager) readFrames(output *os.File) bool {
 			}
 		case "exit":
 			var exit desktopbridge.TerminalExitView
-			if m.directSocket != "" || !frame.isEvent() || !decodeRustManager(frame.Value, &exit) ||
+			if m.direct || !frame.isEvent() || !decodeRustManager(frame.Value, &exit) ||
 				!validRustManagerID(exit.ID) || !validRustManagerExit(exit.ExitCode) {
 				return false
 			}
@@ -480,7 +513,7 @@ func (m *rustTerminalManager) Close() error { return m.close() }
 func (m *rustTerminalManager) shutdown() error {
 	m.closing.Store(true)
 	var err error
-	if m.directSocket != "" {
+	if m.direct {
 		err = m.revoke()
 	}
 	deadline := time.Now().Add(rustManagerCloseTimeout)

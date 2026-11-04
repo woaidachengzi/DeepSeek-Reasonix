@@ -25,7 +25,7 @@ func (r *controllerRuntime) RetainTerminals() (desktopbridge.TerminalRetention, 
 	if r.terminalCreating != 0 {
 		return nil, desktopbridge.ErrTerminalBusy
 	}
-	if manager, ok := r.terminals.(*rustTerminalManager); ok && manager.directSocket != "" {
+	if manager, ok := r.terminals.(*rustTerminalManager); ok && manager.direct {
 		if err := manager.revoke(); err != nil {
 			return nil, err
 		}

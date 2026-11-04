@@ -42,9 +42,10 @@ type TerminalWorkspaceView struct {
 // TerminalEndpoint is an owner-scoped capability for the native terminal host.
 // Keep it out of session snapshots and renderer responses.
 type TerminalEndpoint struct {
-	Path  string `json:"path"`
-	Epoch uint64 `json:"epoch"`
-	Token string `json:"token"`
+	Path    string `json:"path,omitempty"`
+	Address string `json:"address,omitempty"`
+	Epoch   uint64 `json:"epoch"`
+	Token   string `json:"token"`
 }
 
 // Data is base64, preserving binary/escape bytes and split UTF-8 sequences.

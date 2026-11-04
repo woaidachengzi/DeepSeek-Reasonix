@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	"reasonix/internal/desktopbridge"
@@ -14,6 +16,15 @@ import (
 // The worker may spend up to four seconds fencing an in-flight direct
 // request before acknowledging revocation on its bounded control pipe.
 const rustDirectControlTimeout = 6 * time.Second
+
+func validRustTerminalAddress(address string) bool {
+	port, found := strings.CutPrefix(address, "127.0.0.1:")
+	if !found {
+		return false
+	}
+	number, err := strconv.ParseUint(port, 10, 16)
+	return err == nil && number != 0 && port == strconv.FormatUint(number, 10)
+}
 
 func removeRustTerminalSocket(path string) {
 	if path != "" {
@@ -56,7 +67,9 @@ func (m *rustTerminalManager) bind() (desktopbridge.TerminalEndpoint, error) {
 		}
 		m.directEpoch, m.directToken = epoch, token
 	}
-	return desktopbridge.TerminalEndpoint{Path: m.directSocket, Epoch: m.directEpoch, Token: m.directToken}, nil
+	return desktopbridge.TerminalEndpoint{
+		Path: m.directSocket, Address: m.directAddress, Epoch: m.directEpoch, Token: m.directToken,
+	}, nil
 }
 
 // Worker acknowledgement fences both existing sockets and future handshakes

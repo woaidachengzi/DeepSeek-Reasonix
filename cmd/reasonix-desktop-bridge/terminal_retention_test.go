@@ -15,9 +15,13 @@ import (
 
 func terminalLeaseTestProfile(t *testing.T) {
 	t.Helper()
-	profile := t.TempDir()
-	for key, value := range map[string]string{"HOME": t.TempDir(), "REASONIX_HOME": profile, "REASONIX_STATE_HOME": profile,
-		"REASONIX_CACHE_HOME": t.TempDir(), "REASONIX_CREDENTIALS_STORE": "file"} {
+	configureTerminalLeaseTestProfile(t, t.TempDir(), t.TempDir(), t.TempDir())
+}
+
+func configureTerminalLeaseTestProfile(t *testing.T, profile, home, cache string) {
+	t.Helper()
+	for key, value := range map[string]string{"HOME": home, "REASONIX_HOME": profile, "REASONIX_STATE_HOME": profile,
+		"REASONIX_CACHE_HOME": cache, "REASONIX_CREDENTIALS_STORE": "file"} {
 		t.Setenv(key, value)
 	}
 	const config = `default_model = "fixture/deepseek-v4-flash"

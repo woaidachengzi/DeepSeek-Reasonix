@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"reasonix/internal/desktopbridge"
 	"reasonix/internal/desktopterminal"
@@ -27,6 +28,8 @@ type terminalManager interface {
 type terminalManagerFactory func(string, string, *desktopbridge.EventStream) (terminalManager, error)
 
 const rustDirectTerminalBackend = "rust-direct"
+
+const rustTerminalWorkerName = "reasonix-terminal-runtime"
 
 // The ordinary Go backend remains the default. An explicit Rust pilot can
 // only execute the worker shipped alongside this bridge, never a renderer-
@@ -66,7 +69,11 @@ func bundledTerminalWorker() string {
 	if err != nil || !filepath.IsAbs(bridge) {
 		return ""
 	}
-	return filepath.Join(filepath.Dir(bridge), "reasonix-terminal-runtime")
+	name := rustTerminalWorkerName
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	return filepath.Join(filepath.Dir(bridge), name)
 }
 
 // Caller holds terminalMu through each bounded operation. A retained manager
@@ -110,7 +117,7 @@ func (r *controllerRuntime) TerminalWorkspace() (desktopbridge.TerminalWorkspace
 	if err != nil {
 		return desktopbridge.TerminalWorkspaceView{}, err
 	}
-	if direct, ok := manager.(*rustTerminalManager); ok && direct.directSocket != "" {
+	if direct, ok := manager.(*rustTerminalManager); ok && direct.direct {
 		if !direct.directAvailable() {
 			return desktopbridge.TerminalWorkspaceView{}, desktopbridge.ErrTerminalUnavailable
 		}
@@ -131,7 +138,7 @@ func (r *controllerRuntime) BindTerminal() (desktopbridge.TerminalEndpoint, erro
 		return desktopbridge.TerminalEndpoint{}, err
 	}
 	direct, ok := manager.(*rustTerminalManager)
-	if !ok || direct.directSocket == "" {
+	if !ok || !direct.direct {
 		return desktopbridge.TerminalEndpoint{}, desktopbridge.ErrTerminalUnavailable
 	}
 	return direct.bind()

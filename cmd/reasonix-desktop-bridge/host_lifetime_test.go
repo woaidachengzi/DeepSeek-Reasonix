@@ -1,11 +1,16 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -121,4 +126,94 @@ func TestRunRejectsForeignHostBeforeProfileOrReadinessWrites(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestHostLifetimeDetectsRealParentExit(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		t.Skip("native host lifetime is unavailable")
+	}
+	const stage = "REASONIX_TEST_HOST_LIFETIME_STAGE"
+	const parentPID = "REASONIX_TEST_HOST_LIFETIME_PARENT_PID"
+	const armed = "host-lifetime-armed"
+	const cancelled = "host-lifetime-cancelled"
+	const run = "-test.run=^TestHostLifetimeDetectsRealParentExit$"
+	switch os.Getenv(stage) {
+	case "parent":
+		// Windows parent identity uses process creation times. Make the fixture's
+		// parent visibly older even on a system with coarse clock resolution.
+		if runtime.GOOS == "windows" {
+			time.Sleep(25 * time.Millisecond)
+		}
+		child := exec.Command(os.Args[0], run)
+		child.Env = append(os.Environ(), stage+"=child", parentPID+"="+strconv.Itoa(os.Getpid()))
+		child.Stdout, child.Stderr = os.Stdout, os.Stderr
+		if err := child.Run(); err != nil {
+			t.Fatal(err)
+		}
+		return
+	case "child":
+		expected, err := strconv.Atoi(os.Getenv(parentPID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, stop, err := hostLifetimeContext(context.Background(), expected)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stop()
+		fmt.Println(armed)
+		select {
+		case <-ctx.Done():
+			fmt.Println(cancelled)
+		case <-time.After(5 * time.Second):
+			t.Fatal("native parent exit did not cancel the bridge")
+		}
+		return
+	}
+
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer writer.Close()
+	fixture := exec.Command(os.Args[0], run)
+	fixture.Env = append(os.Environ(), stage+"=parent")
+	fixture.Stdout, fixture.Stderr = writer, writer
+	if err := fixture.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer fixture.Wait()
+	defer fixture.Process.Kill()
+	_ = writer.Close()
+	output := make(chan string, 8)
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		defer close(output)
+		scanner := bufio.NewScanner(reader)
+		for scanner.Scan() {
+			select {
+			case output <- scanner.Text():
+			case <-done:
+				return
+			}
+		}
+	}()
+	expect := func(line string) {
+		t.Helper()
+		select {
+		case actual := <-output:
+			if actual != line {
+				t.Fatalf("unexpected native fixture output %q, want %q", actual, line)
+			}
+		case <-time.After(4 * time.Second):
+			t.Fatalf("native fixture did not emit %q", line)
+		}
+	}
+	expect(armed)
+	if err := fixture.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	expect(cancelled)
 }
