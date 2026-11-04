@@ -66,10 +66,9 @@ a migration boundary at the cost of another process and pipe transport.
 
 The [optional pilot package](../../desktop/tauri/README.md#macos-rust-pty-试点)
 has a separate bundle identity. Run the native integrated terminal smoke with
-`--backend rust` to pass the opt-in to its owned test app. Keep the Go default
-until shutdown, fault handling, and real Linux PTY and Windows ConPTY runs
-have their own results. Removing the terminal HTTP/SSE route belongs to the
-next phase, once Rust owns the terminal lifecycle and its output recovery.
+`--backend rust` to pass the opt-in to its owned test app. The later direct
+mode described below moves terminal data off HTTP and SSE after moving
+terminal lifecycle and output recovery into the Rust manager.
 
 ## Rust session manager
 
@@ -129,6 +128,10 @@ notices generated from the locked worker dependencies. Set the terminal
 backend in the pilot's launching environment to select Rust. An unset
 backend continues to select Go.
 
+On a configured non-Windows host, add `--target x86_64-pc-windows-msvc`
+or `--target aarch64-pc-windows-msvc` to build the Windows pilot with
+cargo-xwin. The local cross builds are unsigned.
+
 Linux uses the Unix PTY process backend and the owner-only Unix socket.
 Windows uses native ConPTY, overlapped pipes, and an owned Job Object.
 The shell receives a console's default input and output handles and its
@@ -149,7 +152,7 @@ fixture at a transferred, exact worker. The Go integration fixture uses
 `REASONIX_TERMINAL_TEST_RUST_DIRECT_WORKER_BIN` on both platforms and checks
 live Shell I/O, old-lease revocation and terminal retention after model
 replacement. Windows package launch and pre-24H2 ConPTY behavior require
-their own native runs.
+separate runs from the worker and bridge tests.
 
 The Linux ARM64 acceptance used Alpine's 6.12.114 kernel, a real `devpts`
 mount and an unprivileged guest process. All 16 Rust cases passed, including
@@ -159,9 +162,28 @@ suite passed live Rust PTY I/O, lease replacement and parent death.
 The Windows 11 ARM64 acceptance used build 26300. Nine worker tests, two
 direct wire tests, and two tests of the native host transport passed.
 The Go bridge suite passed its live ConPTY and parent-death cases. The
-Windows x64 Tauri host passed a full cross-check. These runs cover the
-process and transport layers. Packaged AppImage and NSIS WebView
-acceptance remains pending.
+Windows x64 Tauri host passed a full cross-check.
+
+The ad hoc signed macOS pilot at `228812e8f` passed the WKWebView terminal
+fixture with Go in the managed profile and Rust direct in both the
+managed and explicit profiles. Each application run exited normally.
+
+At `4c26e9424`, the same Linux ARM64 AppImage passed the packaged terminal
+fixture in both Go and Rust direct modes on Ubuntu 24.04 with WebKitGTK
+2.52.6, Xvfb, and an isolated D-Bus session. The Windows 11 ARM64 run
+passed the same two modes in WebView2 using the exact binaries extracted
+from the NSIS package. Each mode exercised xterm input, the working
+directory, a real shell, UTF-8 and ANSI output, panel reopen, conversation
+isolation, explicit output-to-chat preview, and normal process cleanup.
+The runners checked that Rust direct used the adjacent packaged worker.
+The exact x64 NSIS payload passed both modes under x64 emulation on the
+same Windows ARM64 guest. Native x64 hardware, NSIS install and uninstall,
+and pre-24H2 ConPTY are separate coverage.
+
+To repeat the Linux package check, run both backends from an unprivileged
+X11 and D-Bus session with `tools/tauri/smoke-linux-integrated-terminal.py`.
+The runner creates an isolated profile and prints the package hash and
+terminal receipt.
 
 The same shell-marker benchmark ran five alternating pairs on each
 platform, with 12 create cycles and 100 warm exchanges per backend in
@@ -174,3 +196,8 @@ platform because the guest and shell environments differ.
 | macOS signed pilot | 6.9 ms | 24.5 ms | 253 µs | 163 µs |
 | Linux Alpine guest | 20.9 ms | 28.9 ms | 22.43 ms | 22.35 ms |
 | Windows 11 guest | 47.2 ms | 46.6 ms | 549 µs | 629 µs |
+
+Keep Go as the default. Rust direct reduces warm exchange latency on the
+macOS pilot, is comparable on the Linux guest, and is slower for warm
+exchanges on the Windows guest. macOS and Linux terminal creation also
+cost more with the separate Rust worker.
