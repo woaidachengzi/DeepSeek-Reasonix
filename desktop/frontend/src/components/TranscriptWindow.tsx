@@ -7,7 +7,7 @@ import type { ProjectionViewProps } from "./TranscriptProjectionView";
 import { TranscriptMeasurementLedger } from "../lib/transcriptMeasurementLedger";
 import type { TimelineBlock, TimelineProjection } from "../lib/transcriptTimeline";
 import { extractTranscriptWindowIndexes } from "../lib/transcriptWindowRange";
-import { commitTranscriptWindowGeometry, findTranscriptMeasurementPublicationBoundary, MAX_MOUNTED_COMPLETED_BLOCKS, type TranscriptWindowGeometry } from "../lib/transcriptWindowGeometry";
+import { captureTranscriptWindowPrefix, commitTranscriptWindowGeometry, findTranscriptMeasurementPublicationBoundary, MAX_MOUNTED_COMPLETED_BLOCKS, type TranscriptWindowGeometry } from "../lib/transcriptWindowGeometry";
 
 const ANCHOR_MEASUREMENT_RADIUS = 4;
 // Keep enough mounted runway for native engines whose scroll event can arrive
@@ -78,14 +78,19 @@ export default function TranscriptWindow({
   const scrollMargin = coldContainer && scrollElement
     ? coldContainer.getBoundingClientRect().top - scrollElement.getBoundingClientRect().top + nativeViewport.scrollTop
     : 0;
-  const virtualizer = useVirtualizer({
-    count: split.cold.length,
-    getScrollElement: () => scrollElement,
-    estimateSize: (index) => {
+  const measurementOptions = useMemo(() => ({
+    estimateSize: (index: number) => {
       const block = split.cold[index];
       return measurementLedger.sizeFor(block.key, () => estimateBlock(block));
     },
-    getItemKey: (index) => split.cold[index].key,
+    // TanStack invalidates measurements when this getter changes. Keep it
+    // stable across viewport updates, but invalidate when estimates or keys change.
+    getItemKey: (index: number) => split.cold[index].key,
+  }), [estimateBlock, measurementLedger, split.cold]);
+  const virtualizer = useVirtualizer({
+    count: split.cold.length,
+    getScrollElement: () => scrollElement,
+    ...measurementOptions,
     overscan: 0,
     // The window adapter owns the DOM-to-ledger commit below. TanStack still
     // observes stable item identities, but cannot publish ResizeObserver
@@ -123,13 +128,22 @@ export default function TranscriptWindow({
   // carrying it through zero would make the first content unreachable.
   const origin = Math.max(-nativeViewport.scrollTop, Math.min(nativeViewport.scrollTop, refinedOrigin));
   const candidateItems = virtualizer.getVirtualItems();
+  // The pinned virtualizer publishes a fresh view after each prefix rebuild,
+  // even when its backing storage and total extent are unchanged. Copy that
+  // view before it can mutate, and reuse only our owned copy on range renders.
+  const measurements = virtualizer.measurementsCache;
+  const prefixSnapshot = useMemo(() => captureTranscriptWindowPrefix(measurements, totalSize, scrollMargin),
+    [measurements, scrollMargin, totalSize]);
   const committedGeometryRef = useRef<TranscriptWindowGeometry<(typeof candidateItems)[number]> | undefined>(undefined);
   const pendingMeasurementCommit = useRef(false);
   const measurementNeedsRender = useRef(false);
-  const structureRevision = `${split.cold.length}:${split.cold[0]?.key ?? ""}:${split.cold[split.cold.length - 1]?.key ?? ""}`;
+  // The reader may retain an older range only while its positions still
+  // belong to the same keys. Equal-length history patches can replace keys
+  // in the middle without changing either end of the cold window.
+  const structureRevision = useMemo(() => JSON.stringify(split.cold.map(block => block.key)), [split.cold]);
   const geometry = commitTranscriptWindowGeometry({
     candidate: candidateItems,
-    measurements: virtualizer.measurementsCache,
+    snapshot: prefixSnapshot,
     retainedIndexes,
     previous: committedGeometryRef.current,
     residentCount: split.resident.length,

@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Build (never grant permissions or run) the local Cua acceptance fixture."""
+import argparse
 import plistlib
 from pathlib import Path
 import shutil
 import subprocess
 
 repo = Path(__file__).resolve().parents[3]
-root = repo / 'desktop/tauri/target/cua-acceptance.noindex'
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--output-dir', type=Path, default=repo / 'desktop/tauri/target/cua-acceptance.noindex',
+                    help='build in a separate directory without replacing an existing QA bundle')
+root = parser.parse_args().output_dir.resolve()
 app = root / 'Reasonix Cua QA.app'
 contents = app / 'Contents'
 binary = contents / 'MacOS/Reasonix Cua QA'

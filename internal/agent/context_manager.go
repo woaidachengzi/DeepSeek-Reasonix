@@ -47,6 +47,7 @@ type ContextPreparePolicy struct {
 
 // PreparedContext is the frozen result of a successful Prepare transaction.
 type PreparedContext struct {
+	// Messages has independent message slots; nested values are read-only.
 	Messages          []provider.Message
 	InputTokens       int
 	ProjectionVersion uint64
@@ -108,7 +109,7 @@ func (m ContextManager) prepareOnce(ctx context.Context, policy ContextPreparePo
 	est := a.estimatedVisibleRequestTokens(visible)
 	viewEst := est
 	prepared := PreparedContext{
-		Messages:          append([]provider.Message(nil), visible...),
+		Messages:          visible,
 		InputTokens:       est,
 		ProjectionVersion: a.currentProjectionVersion(),
 	}
@@ -335,7 +336,7 @@ func (m ContextManager) currentPrepared() PreparedContext {
 	}
 	visible := m.agent.modelVisibleMessages()
 	return PreparedContext{
-		Messages:          append([]provider.Message(nil), visible...),
+		Messages:          visible,
 		InputTokens:       m.agent.estimatedVisibleRequestTokens(visible),
 		ProjectionVersion: m.agent.currentProjectionVersion(),
 	}

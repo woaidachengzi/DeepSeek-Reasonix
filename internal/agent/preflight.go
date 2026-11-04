@@ -15,7 +15,9 @@ var ErrCompactionRequired = errors.New("context exceeds provider limit and compa
 
 // modelVisibleMessages returns the provider-bound message list: a valid
 // projection plus any post-projection appends, otherwise the full canonical
-// transcript. LocalOnly stripping still happens in prepareSamplingRequest.
+// transcript. The outer slice is detached from both inputs; nested values are
+// shared and must be treated as read-only. LocalOnly stripping still happens
+// in prepareSamplingRequest.
 func (a *Agent) modelVisibleMessages() []provider.Message {
 	if a == nil || a.sess.conversation == nil {
 		return nil

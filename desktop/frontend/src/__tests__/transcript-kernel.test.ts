@@ -1,4 +1,5 @@
-import { commitTranscriptWindowGeometry } from "../lib/transcriptWindowGeometry";
+import { Virtualizer, type VirtualItem } from "@tanstack/react-virtual";
+import { captureTranscriptWindowPrefix, commitTranscriptWindowGeometry } from "../lib/transcriptWindowGeometry";
 import { TranscriptMeasurementLedger } from "../lib/transcriptMeasurementLedger";
 import { TranscriptKernel, type TranscriptKernelClock, type TranscriptKernelEvent } from "../lib/transcriptKernel";
 import { canFollowQuestionAppend, shouldFollowSubmittedQuestion } from "../lib/transcriptGrouping";
@@ -221,18 +222,36 @@ ok(movedNativeIsNative, "a physical offset that diverges from the writer target 
 // The adapter closes a safe size batch while the kernel still owns native input.
 const nativeBatchWrites = writes.length;
 kernel.renewNativeGesture(snapshot, 320, () => {});
-const batchItems = Array.from({ length: 50 }, (_, index) => ({
-  index, key: `batch:${index}`, start: index * 100, end: (index + 1) * 100, size: 100,
+const batchItems: VirtualItem[] = Array.from({ length: 50 }, (_, index) => ({
+  index, key: `batch:${index}`, start: index * 100, end: (index + 1) * 100, size: 100, lane: 0,
 }));
-const batchInput = { candidate: batchItems.slice(0, 38), measurements: batchItems,
+const batchInput = { candidate: batchItems.slice(0, 38),
   retainedIndexes: new Set<number>(), structureRevision: "batch", scrollTop: 200, clientHeight: 500,
   scrollMargin: 0, totalSize: 5000, maxItems: 38, direction: "forward" as const,
   gestureActive: kernel.userGestureActive, residentCount: 2, forceFull: false };
-const batchBefore = commitTranscriptWindowGeometry(batchInput);
-const measuredBatch = batchItems.map(item => ({ ...item, size: item.size + (item.index === 20 ? 24 : 0),
-  start: item.start + (item.index > 20 ? 24 : 0), end: item.end + (item.index >= 20 ? 24 : 0) }));
-const batchAfter = commitTranscriptWindowGeometry({ ...batchInput, candidate: measuredBatch.slice(0, 38),
-  measurements: measuredBatch, totalSize: 5024, previous: batchBefore, measurementCommit: true });
+const batchVirtualizer = new Virtualizer<HTMLDivElement, Element>({
+  count: batchItems.length, getScrollElement: () => null, estimateSize: () => 100,
+  getItemKey: index => batchItems[index].key,
+  scrollToFn: () => {}, observeElementRect: () => {}, observeElementOffset: () => {},
+});
+const initialExtent = batchVirtualizer.getTotalSize();
+const initialView = batchVirtualizer.measurementsCache;
+const initialPrefix = captureTranscriptWindowPrefix(initialView, initialExtent, 0);
+const batchBefore = commitTranscriptWindowGeometry({ ...batchInput, snapshot: initialPrefix });
+const batchScrolled = commitTranscriptWindowGeometry({ ...batchInput, scrollTop: 400, snapshot: initialPrefix, previous: batchBefore });
+ok(batchScrolled.covered && batchScrolled.prefix === batchBefore.prefix,
+  "native progress verifies a new range while reusing the owned prefix");
+// Two sizes change but cancel in the total. The real lazy TanStack view must
+// still change identity so a viewport render cannot use the previous snapshot.
+batchVirtualizer.resizeItem(20, 124);
+batchVirtualizer.resizeItem(21, 76);
+const measuredExtent = batchVirtualizer.getTotalSize();
+const measuredView = batchVirtualizer.measurementsCache;
+const measuredPrefix = captureTranscriptWindowPrefix(measuredView, measuredExtent, 0);
+ok(initialExtent === measuredExtent && initialView !== measuredView && batchBefore.prefix.items[21].start === 2100,
+  "equal-extent size batches invalidate the lazy view without mutating the painted snapshot");
+const batchAfter = commitTranscriptWindowGeometry({ ...batchInput, snapshot: measuredPrefix,
+  previous: batchBefore, measurementCommit: true });
 kernel.advanceGeometry();
 clock.flushFrames();
 ok(batchAfter.prefix.items[21].start === 2124 && batchAfter.prefix.items[2].start === 200,

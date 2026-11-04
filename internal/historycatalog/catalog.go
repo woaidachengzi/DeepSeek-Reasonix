@@ -652,26 +652,7 @@ func (c *Catalog) Search(ctx context.Context, req SearchRequest) (SearchResult, 
 			where = append(where, `s.root IN (`+strings.Join(placeholders, ",")+`)`)
 		}
 	}
-	baseQuery := `SELECT d.id AS id,d.source_path AS source_path,s.root AS root,s.source AS source,s.scope AS scope,
-		s.workspace_root AS workspace_root,s.content_digest AS content_digest,d.message_index AS message_index,
-		d.part_index AS part_index,d.role AS role,d.kind AS kind,d.tool_name AS tool_name,bm25(history_fts) AS rank,
-		s.custom_title AS custom_title,s.topic_title AS topic_title,s.last_activity_at AS last_activity_at
-        FROM history_fts JOIN history_documents d ON d.id=history_fts.rowid JOIN history_sources s ON s.path=d.source_path
-		WHERE ` + strings.Join(where, ` AND `)
-	query := baseQuery + ` ORDER BY bm25(history_fts),d.source_path,d.message_index,d.part_index,d.id LIMIT ?`
-	if after := req.After; after != nil {
-		query = `WITH ranked AS MATERIALIZED (` + baseQuery + `)
-			SELECT * FROM ranked WHERE rank>? OR (rank=? AND source_path>?) OR
-			(rank=? AND source_path=? AND message_index>?) OR
-			(rank=? AND source_path=? AND message_index=? AND part_index>?) OR
-			(rank=? AND source_path=? AND message_index=? AND part_index=? AND id>?)
-			ORDER BY rank,source_path,message_index,part_index,id LIMIT ?`
-		args = append(args, after.Rank, after.Rank, after.SessionPath,
-			after.Rank, after.SessionPath, after.MessageIndex,
-			after.Rank, after.SessionPath, after.MessageIndex, after.PartIndex,
-			after.Rank, after.SessionPath, after.MessageIndex, after.PartIndex, after.RowID)
-	}
-	args = append(args, limit)
+	query, args := historySearchQuery(strings.Join(where, ` AND `), args, req.After, limit)
 	rows, err := c.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return out, err
@@ -680,8 +661,8 @@ func (c *Catalog) Search(ctx context.Context, req SearchRequest) (SearchResult, 
 	for rows.Next() {
 		var item Candidate
 		if err := rows.Scan(&item.RowID, &item.SessionPath, &item.Root, &item.Source, &item.Scope, &item.WorkspaceRoot, &item.ContentDigest,
-			&item.MessageIndex, &item.PartIndex, &item.Role, &item.Kind, &item.ToolName, &item.Rank,
-			&item.SessionTitle, &item.TopicTitle, &item.LastActivityAt); err != nil {
+			&item.MessageIndex, &item.PartIndex, &item.Role, &item.Kind, &item.ToolName,
+			&item.SessionTitle, &item.TopicTitle, &item.LastActivityAt, &item.Rank); err != nil {
 			return out, err
 		}
 		if !catalogPathWithin(item.SessionPath, item.Root) {

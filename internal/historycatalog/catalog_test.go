@@ -3,6 +3,7 @@ package historycatalog
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"reasonix/internal/agent"
@@ -160,12 +161,19 @@ func TestSearchKeysetContinuesPastCatalogLimit(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	root := t.TempDir()
-	path := filepath.Join(root, "many.jsonl")
-	messages := make([]provider.Message, 0, 5)
-	for range 5 {
-		messages = append(messages, provider.Message{Role: provider.RoleUser, Content: "shared pagination marker"})
+	// Both sessions match the same query and produce ties at every keyset
+	// boundary, including identical tool-error/output rows whose IDs differ.
+	for _, name := range []string{"alpha.jsonl", "beta.jsonl"} {
+		saveMessages(t, filepath.Join(root, name),
+			provider.Message{Role: provider.RoleUser, Content: "pagination pagination marker"},
+			provider.Message{Role: provider.RoleAssistant, ToolCalls: []provider.ToolCall{
+				{ID: "a", Name: "bash", Arguments: `{"command":"pagination marker"}`},
+				{ID: "b", Name: "bash", Arguments: `{"command":"pagination marker"}`},
+			}},
+			provider.Message{Role: provider.RoleTool, ToolCallID: "a", Name: "bash", Content: "Error: pagination marker"},
+			provider.Message{Role: provider.RoleTool, ToolCallID: "b", Name: "bash", Content: "pagination marker"},
+		)
 	}
-	saveMessages(t, path, messages...)
 	catalog, err := Open(ctx, Options{Path: filepath.Join(t.TempDir(), "history.sqlite")})
 	if err != nil {
 		t.Fatal(err)
@@ -174,9 +182,18 @@ func TestSearchKeysetContinuesPastCatalogLimit(t *testing.T) {
 	if err := catalog.ReconcileRoot(ctx, Root{Path: root, Source: "project", Scope: "project", WorkspaceRoot: root}); err != nil {
 		t.Fatal(err)
 	}
-	request := SearchRequest{Query: "pagination", Kinds: []string{"user_text"}, Roots: []string{root}, Limit: 2}
-	seen := map[int]bool{}
-	for {
+	if _, err := catalog.db.ExecContext(ctx, `UPDATE history_sources SET custom_title='Title',topic_title='Topic'`); err != nil {
+		t.Fatal(err)
+	}
+	request := SearchRequest{Query: "pagination", Scope: "project", WorkspaceRoot: root, Roots: []string{root}, Limit: 20,
+		Kinds: []string{"user_text", "tool_input", "tool_error", "tool_output"}}
+	complete, err := catalog.Search(ctx, request)
+	if err != nil || len(complete.Items) != 12 {
+		t.Fatalf("unpaged result: %d items, %v", len(complete.Items), err)
+	}
+	request.Limit = 1
+	var paged []Candidate
+	for range len(complete.Items) + 1 {
 		result, err := catalog.Search(ctx, request)
 		if err != nil {
 			t.Fatal(err)
@@ -184,18 +201,13 @@ func TestSearchKeysetContinuesPastCatalogLimit(t *testing.T) {
 		if len(result.Items) == 0 {
 			break
 		}
-		for _, item := range result.Items {
-			if seen[item.MessageIndex] {
-				t.Fatalf("message %d repeated across keyset pages", item.MessageIndex)
-			}
-			seen[item.MessageIndex] = true
-		}
+		paged = append(paged, result.Items...)
 		last := result.Items[len(result.Items)-1]
 		request.After = &SearchCursor{Rank: last.Rank, SessionPath: last.SessionPath, MessageIndex: last.MessageIndex,
 			PartIndex: last.PartIndex, RowID: last.RowID}
 	}
-	if len(seen) != len(messages) {
-		t.Fatalf("indexed messages=%d, want %d", len(seen), len(messages))
+	if !slices.Equal(paged, complete.Items) {
+		t.Fatalf("keyset pages differ from one complete search:\n got %+v\nwant %+v", paged, complete.Items)
 	}
 }
 

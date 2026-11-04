@@ -1,6 +1,46 @@
 import AppKit
 import WebKit
 import CryptoKit
+import ImageIO
+
+private let latencyFlag = "--measure-local-latency"
+private let inputFlag = "--allow-local-input"
+private let permissionStatusFlag = "--check-local-latency-permissions"
+
+private struct WireReply {
+    var body: [String:Any] = [:]
+    var bytes = 0
+    var pipeNanos: UInt64 = 0
+    var jsonNanos: UInt64 = 0
+    var accepted: Bool { body["is_error"] as? Bool == false }
+}
+
+private func nowNanos() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
+private func milliseconds(_ nanos: UInt64) -> Double { Double(nanos) / 1_000_000 }
+
+private func latencyPoint(_ reply: [String:Any], width: Int, height: Int) -> (capture: String, x: Double, y: Double)? {
+    guard let result = reply["result"] as? [String:Any],
+          let capture = result["capture_id"] as? String, !capture.isEmpty,
+          let elements = result["elements"] as? [[String:Any]] else { return nil }
+    let buttons = elements.filter { $0["role"] as? String == "AXButton" && $0["label"] as? String == "Cua 本地测试按钮" }
+    guard buttons.count == 1, let frame = buttons[0]["screenshot_frame"] as? [String:Double],
+          let x = frame["x"], let y = frame["y"], let w = frame["w"], let h = frame["h"],
+          [x,y,w,h].allSatisfy(\.isFinite), x >= 0, y >= 0, w > 0, h > 0,
+          x + w <= Double(width), y + h <= Double(height) else { return nil }
+    return (capture, x + w/2, y + h/2)
+}
+
+private func latencyStats(_ values: [Double]) -> [String:Double] {
+    let sorted = values.sorted()
+    let mid = sorted.count/2
+    let median = sorted.count.isMultiple(of: 2) ? (sorted[mid-1] + sorted[mid])/2 : sorted[mid]
+    return ["median":median, "max":sorted[sorted.count-1]]
+}
+
+private func writeLatencyReport(_ report: [String:Any]) {
+    guard let data = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]) else { return }
+    FileHandle.standardOutput.write(data + Data([10]))
+}
 
 final class Fixture: NSObject, NSApplicationDelegate {
     lazy var sourceFingerprint = SHA256.hash(data: try! Data(contentsOf: Bundle.main.resourceURL!.appendingPathComponent("upstream.json"))).map { String(format:"%02x",$0) }.joined()
@@ -8,6 +48,7 @@ final class Fixture: NSObject, NSApplicationDelegate {
     let field = NSTextField(frame: NSRect(x: 30, y: 365, width: 600, height: 32))
     let status = NSTextField(labelWithString: "等待临时授权，只测试本窗口。")
     var count = 0
+    var lastClickNanos: UInt64 = 0
     let web = WKWebView(frame: NSRect(x: 30, y: 20, width: 650, height: 225))
     var busy = false
     var process: Process!
@@ -15,7 +56,11 @@ final class Fixture: NSObject, NSApplicationDelegate {
     var output: FileHandle!
     var buffer = Data()
     var sequence = 0
+    let workerQueue = DispatchQueue(label: "io.reasonix.cua.qa.worker")
     var timer: Timer?
+    var latencyDeadline: Timer?
+    var latencyRuns: Int?
+    var latencyFinished = false
     var sentryTimer: Timer?
     var sentryDirectory: URL?
     var sentryMonitoring = false
@@ -41,6 +86,10 @@ final class Fixture: NSObject, NSApplicationDelegate {
         window.contentView!.addSubview(web)
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        if let runs = latencyRuns {
+            startLatency(runs)
+            return
+        }
         activationObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { note in
             guard self.sentryMonitoring,
                   let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
@@ -52,24 +101,27 @@ final class Fixture: NSObject, NSApplicationDelegate {
             return event
         }
         sentryTimer = Timer.scheduledTimer(withTimeInterval: 0.02, repeats: true) { _ in self.sentryTick() }
-        process = Process()
-        process.executableURL = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("reasonix-cua-runtime")
-        let stdin = Pipe(), stdout = Pipe()
-        process.standardInput = stdin; process.standardOutput = stdout
-        process.standardError = FileHandle.nullDevice
-        input = stdin.fileHandleForWriting; output = stdout.fileHandleForReading
-        do { try process.run() } catch { log(["launch_error": "\(error)"]); return }
-        DispatchQueue.global().async { self.log(self.call(["action":"status"])) }
+        do { try startWorker() } catch { log(["launch_error": "\(error)"]); return }
+        workerQueue.async { self.log(self.call(["action":"status"])) }
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
             let flag = "/private/tmp/reasonix-cua-qa-command"
             guard let command = try? String(contentsOfFile: flag, encoding: .utf8) else { return }
             try? FileManager.default.removeItem(atPath: flag)
             guard !self.busy else { return }
             self.busy = true
-            DispatchQueue.global().async { self.run(command.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            self.workerQueue.async { self.run(command.trimmingCharacters(in: .whitespacesAndNewlines)) }
         }
     }
-    @objc func clicked() { count += 1; status.stringValue = "本地按钮计数：\(count)" }
+    func startWorker() throws {
+        process = Process()
+        process.executableURL = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("reasonix-cua-runtime")
+        let stdin = Pipe(), stdout = Pipe()
+        process.standardInput = stdin; process.standardOutput = stdout
+        process.standardError = FileHandle.nullDevice
+        input = stdin.fileHandleForWriting; output = stdout.fileHandleForReading
+        try process.run()
+    }
+    @objc func clicked() { lastClickNanos = nowNanos(); count += 1; status.stringValue = "本地按钮计数：\(count)" }
     func sentryTick() {
         guard let directory = sentryDirectory else { return }
         let control = directory.appendingPathComponent("command")
@@ -110,19 +162,143 @@ final class Fixture: NSObject, NSApplicationDelegate {
         }
     }
     func call(_ request: [String:Any]) -> [String:Any] {
+        exchange(request).body
+    }
+    private func exchange(_ request: [String:Any]) -> WireReply {
         sequence += 1
         let app = NSRunningApplication.current
         let target: [String:Any] = ["pid":app.processIdentifier,"name":"Reasonix Cua QA","bundle_id":Bundle.main.bundleIdentifier!,"launch_time":app.launchDate!.timeIntervalSince1970]
         let envelope: [String:Any] = ["protocol":1,"id":sequence,"source_fingerprint":sourceFingerprint,"request":request,"approved_target":target,"foreground_approved":request["delivery_mode"] as? String == "foreground"]
-        input.write(try! JSONSerialization.data(withJSONObject: envelope) + Data([10]))
-        while buffer.firstIndex(of: 10) == nil {
+        let requestLine = try! JSONSerialization.data(withJSONObject: envelope) + Data([10])
+        let sent = nowNanos()
+        do { try input.write(contentsOf: requestLine) }
+        catch { return WireReply(body: ["error":"worker input closed"]) }
+        var newline = buffer.firstIndex(of: 10)
+        while newline == nil && buffer.count <= 15 * 1024 * 1024 {
             let chunk = output.availableData
-            if chunk.isEmpty { return ["error":"worker ended"] }
+            if chunk.isEmpty { return WireReply(body: ["error":"worker ended"]) }
+            let start = buffer.endIndex
             buffer.append(chunk)
+            newline = buffer[start...].firstIndex(of: 10)
         }
-        let end = buffer.firstIndex(of: 10)!
-        let line = buffer.prefix(upTo: end); buffer.removeSubrange(...end)
-        return (try? JSONSerialization.jsonObject(with: line)) as? [String:Any] ?? ["error":"invalid reply"]
+        let received = nowNanos()
+        guard let end = newline, buffer.distance(from: buffer.startIndex, to: end) <= 15 * 1024 * 1024 else {
+            return WireReply(body: ["error":"worker reply exceeded limit"])
+        }
+        let line = buffer.prefix(upTo: end)
+        defer { buffer.removeSubrange(...end) }
+        let body = (try? JSONSerialization.jsonObject(with: line)) as? [String:Any]
+        let decoded = nowNanos()
+        guard let body, body["protocol"] as? Int == 1, body["id"] as? Int == sequence,
+              body["driver"] as? String == "cua", body["source_fingerprint"] as? String == sourceFingerprint else {
+            return WireReply(body: ["error":"invalid worker response identity"])
+        }
+        return WireReply(body: body, bytes: line.count, pipeNanos: received - sent, jsonNanos: decoded - received)
+    }
+
+    private func startLatency(_ runs: Int) {
+        do { try startWorker() }
+        catch { finishLatency(["ok":false,"stage":"worker_launch"]); return }
+        latencyDeadline = Timer.scheduledTimer(withTimeInterval: 60, repeats: false) { _ in
+            self.finishLatency(["ok":false,"stage":"deadline"])
+        }
+        // Let the own-window activation settle. No automatic refocus later.
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(350)) {
+            self.workerQueue.async { self.measureLatency(runs) }
+        }
+    }
+
+    private func finishLatency(_ report: [String:Any]) {
+        guard !latencyFinished else { return }
+        latencyFinished = true
+        latencyDeadline?.invalidate()
+        writeLatencyReport(report)
+        NSApp.terminate(nil)
+    }
+
+    private func measureLatency(_ runs: Int) {
+        var samples: [[String:Double]] = []
+        func fail(_ stage: String) {
+            let completed = samples.count
+            DispatchQueue.main.async { self.finishLatency(["ok":false,"stage":stage,"completed":completed]) }
+        }
+        func ready(_ expected: Int? = nil) -> Bool {
+            DispatchQueue.main.sync {
+                !latencyFinished && window.isKeyWindow && window.isVisible && !window.isMiniaturized
+                    && (expected == nil || window.windowNumber == expected)
+                    && NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid()
+            }
+        }
+        let permissions = exchange(["action":"status"])
+        guard permissions.accepted, let state = permissions.body["result"] as? [String:Any],
+              state["accessibility"] as? Bool == true, state["screen_recording"] as? Bool == true else {
+            fail("worker_permissions_unavailable"); return
+        }
+        let windowID = DispatchQueue.main.sync { window.windowNumber }
+        let observe: [String:Any] = ["action":"observe", "pid":getpid(), "window_id":windowID]
+        var previousCapture: String?
+        for attempt in 0...runs {
+            guard ready(windowID) else { fail("fixture_not_frontmost"); return }
+            let observationStarted = nowNanos()
+            let observed = exchange(observe)
+            guard observed.accepted, let state = observed.body["result"] as? [String:Any],
+                  state["pid"] as? Int32 == getpid(), state["window_id"] as? Int == windowID else {
+                fail("observe_fixture_identity_invalid"); return
+            }
+            guard let images = observed.body["images"] as? [[String:Any]], images.count == 1,
+                  images[0]["mime_type"] as? String == "image/png",
+                  let encoded = images[0]["data_base64"] as? String else {
+                fail("observe_png_missing"); return
+            }
+            let validationStarted = nowNanos()
+            guard encoded.utf8.count <= 5 * 1024 * 1024, let png = Data(base64Encoded: encoded),
+                  let source = CGImageSourceCreateWithData(png as CFData, nil),
+                  CGImageSourceGetType(source) as String? == "public.png",
+                  let metadata = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString:Any],
+                  let width = metadata[kCGImagePropertyPixelWidth] as? Int, width > 0,
+                  let height = metadata[kCGImagePropertyPixelHeight] as? Int, height > 0 else {
+                fail("observe_png_invalid"); return
+            }
+            let recognitionStarted = nowNanos()
+            guard let point = latencyPoint(observed.body, width: width, height: height), point.capture != previousCapture else {
+                fail("fixture_button_not_recognized"); return
+            }
+            previousCapture = point.capture
+            let recognitionFinished = nowNanos()
+            if attempt == 0 { continue } // Warm observation only; no warm-up input.
+            guard ready(windowID) else { fail("fixture_not_frontmost"); return }
+            let before = DispatchQueue.main.sync { count }
+            let clickStarted = nowNanos()
+            let click = exchange(["action":"click","pid":getpid(),"window_id":windowID,
+                                  "capture_id":point.capture,"x":point.x,"y":point.y,"delivery_mode":"foreground"])
+            guard click.accepted else { fail("click_refused_or_uncertain"); return }
+            var readback = DispatchQueue.main.sync { (count, lastClickNanos) }
+            let deadline = nowNanos() + 1_000_000_000
+            while readback.0 == before && nowNanos() < deadline && ready(windowID) {
+                Thread.sleep(forTimeInterval: 0.005)
+                readback = DispatchQueue.main.sync { (count, lastClickNanos) }
+            }
+            guard readback.0 == before + 1, readback.1 >= clickStarted, ready(windowID) else {
+                fail("click_not_independently_confirmed"); return
+            }
+            samples.append(["observe_worker_and_pipe_ms":milliseconds(observed.pipeNanos),
+                            "observe_json_ms":milliseconds(observed.jsonNanos),
+                            "observe_wire_bytes":Double(observed.bytes),
+                            "png_bytes":Double(png.count),
+                            "fixture_png_validation_ms":milliseconds(recognitionStarted - validationStarted),
+                            "fixture_ax_label_lookup_ms":milliseconds(recognitionFinished - recognitionStarted),
+                            "click_worker_and_pipe_ms":milliseconds(click.pipeNanos),
+                            "click_json_ms":milliseconds(click.jsonNanos),
+                            "click_to_fixture_callback_ms":milliseconds(readback.1 - clickStarted),
+                            "observe_to_verified_click_ms":milliseconds(nowNanos() - observationStarted)])
+        }
+        let summary = samples[0].keys.reduce(into: [String:[String:Double]]()) { result, field in
+            result[field] = latencyStats(samples.map { $0[field]! })
+        }
+        let report: [String:Any] = ["ok":true,"samples":samples,"summary":summary,
+                                    "source_fingerprint":sourceFingerprint,
+                                    "driver_version":permissions.body["version"] as? String ?? ""]
+        DispatchQueue.main.async { self.finishLatency(report) }
     }
     func log(_ value: [String:Any]) {
         var small = value
@@ -222,9 +398,39 @@ final class Fixture: NSObject, NSApplicationDelegate {
         log(observation())
         DispatchQueue.main.async { self.web.evaluateJavaScript("({value:document.querySelector('input').value,button:document.querySelector('button').textContent})") { result,error in self.log(["web_readback":result ?? "missing","error":error.map { "\($0)" } ?? ""]) } }
     }
-    func applicationWillTerminate(_ notification: Notification) { input?.closeFile(); process?.terminate() }
+    func applicationWillTerminate(_ notification: Notification) {
+        if process?.isRunning == true { process.terminate() }
+        input?.closeFile()
+    }
+}
+let arguments = Array(CommandLine.arguments.dropFirst())
+var latencyRuns: Int?
+if arguments.contains(permissionStatusFlag) {
+    guard arguments == [permissionStatusFlag], Bundle.main.bundleIdentifier == "io.reasonix.cua.qa" else {
+        writeLatencyReport(["ok":false,"stage":"expected_qa_bundle_and_status_only"])
+        exit(2)
+    }
+    let accessibility = AXIsProcessTrusted()
+    let screenRecording = CGPreflightScreenCaptureAccess()
+    let inputPosting = CGPreflightPostEventAccess()
+    writeLatencyReport(["accessibility":accessibility,"screen_recording":screenRecording,"input_posting":inputPosting,
+                        "ready":accessibility && screenRecording && inputPosting])
+    exit(0)
+}
+if arguments.contains(latencyFlag) || arguments.contains(inputFlag) {
+    guard arguments.count == 3, arguments[0] == latencyFlag,
+          let runs = Int(arguments[1]), (1...10).contains(runs), arguments[2] == inputFlag,
+          Bundle.main.bundleIdentifier == "io.reasonix.cua.qa" else {
+        writeLatencyReport(["ok":false,"stage":"expected_qa_bundle_and_explicit_input_opt_in"])
+        exit(2)
+    }
+    guard AXIsProcessTrusted(), CGPreflightScreenCaptureAccess(), CGPreflightPostEventAccess() else {
+        writeLatencyReport(["ok":false,"stage":"fixture_permissions_unavailable"])
+        exit(3)
+    }
+    latencyRuns = runs
 }
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
-let delegate = Fixture(); app.delegate = delegate
+let delegate = Fixture(); delegate.latencyRuns = latencyRuns; app.delegate = delegate
 app.run()

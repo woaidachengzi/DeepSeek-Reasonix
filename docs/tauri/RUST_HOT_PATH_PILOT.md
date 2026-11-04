@@ -888,3 +888,59 @@ The receipt regression keeps same-view backoff in force and checks that a
 changed input on a later turn can reset it. The related context-manager race
 tests passed. First-token latency still includes provider and network time;
 these measurements establish only the change on the local side.
+
+## Follow-up: history search and viewport movement
+
+Cursor pages in the history catalog still rank every FTS match, but the
+temporary ranked table now carries only the keys used for sorting. The result
+metadata is loaded after choosing the page. BM25 ranking, scope filters and
+the full cursor order are unchanged. With 10,000 synthetic sessions and a
+50-row page on Apple M4 (five runs per version), median cursor-page time was
+26.12 → 21.58 ms. The first page was 16.24 → 16.21 ms. The single-row page
+regression compares every returned field and the full order against the
+unpaged result, including ties. History catalog, history and retrieval race
+tests passed.
+
+```sh
+go test ./internal/historycatalog -run '^$' -bench '^BenchmarkWarmSearchTenThousandSources$' -benchmem -count=5
+```
+
+The model-visible projection already supplies its own message slice. Context
+preparation now passes that slice through instead of copying every message
+slot again. Nested values are still read-only. The snapshot regression mutates
+the returned slots and checks that canonical history, the compressed view and
+its live tail are all intact. With the same sampling benchmark, five alternating
+runs on Apple M4 (`GOMAXPROCS=4`) reduced long-case allocations from 4.22 to
+3.63 MB per request; the short and image cases also dropped about 14%. Latency
+changed only 1–3% in this run, so these results support the allocation saving.
+
+The renderer keeps a validated copy of the virtualizer's position table until
+the table is rebuilt. The viewport still checks range coverage on each move;
+size publication creates a new snapshot even when the total height does not
+change. The retained range now compares the complete ordered key sequence,
+so a same-length replacement in the middle cannot reuse a removed block's
+placement during native input. Deterministic tests, production build and the
+Chrome scroll/selection/composer suite passed.
+
+Five serial alternating 1200×800 WKWebView rounds on a synthetic 1,000-turn
+transcript (warm-up excluded) compared the frontend from `0292dcb79` with the
+candidate. Navigation median was 55 → 54 ms and the median of the per-run rAF
+P95 intervals was 33 → 32 ms. The worst sampled interval was 71 → 59 ms,
+but intervals above 50 ms rose from 16 to 18. Both builds had zero empty
+viewports and stayed within 40 mounted blocks. These results show no clear
+end-to-end latency change. The probe uses product question navigation via DOM
+events, and this WKWebView lacks the Long Tasks API. rAF cadence is not paint
+time, native wheel latency, or a Tauri IPC measurement.
+
+Five separate alternating Chrome CDP rounds with the same built assets and
+synthetic workload measured median cumulative script time of 443.65 →
+413.86 ms and layout time of 91.91 → 82.68 ms. Task time was 793.40 → 757.21 ms;
+Long Tasks entries across all five runs were 12 → 14. These figures include
+fixture setup and probe work. The Chrome reduction in script and layout cost
+does not establish that long frames fell or that WKWebView paint got faster.
+
+The cross-process event path keeps the current cursor and delivery behavior.
+The previous split benchmarks do not establish a remaining bottleneck in
+native Tauri emission or WebView handling. The separate Cua QA app now has an
+opt-in observe-to-click latency mode for its own window; this change was built
+and checked without granting permissions or taking live samples.

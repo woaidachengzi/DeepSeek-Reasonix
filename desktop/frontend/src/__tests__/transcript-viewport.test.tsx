@@ -253,6 +253,28 @@ try {
     "the identity-stable jump-to-bottom action restores native tail geometry through the kernel",
   );
 
+  const middleItems = turns(135);
+  await harness.render(middleItems, { geometrySessionKey: "replace-middle" });
+  await harness.settle();
+  const middleScroller = harness.scrollElement();
+  await act(async () => {
+    middleScroller.dispatchEvent(new WheelEvent("wheel", { deltaY: -100, bubbles: true }));
+    middleScroller.scrollTop = middleScroller.scrollHeight / 2;
+    middleScroller.dispatchEvent(new Event("scroll"));
+  });
+  await harness.flush();
+  const middle = Array.from(middleScroller.querySelectorAll<HTMLElement>(".transcript__window-item"))
+    .find(block => block.getBoundingClientRect().top > 0 && block.getBoundingClientRect().bottom < 800)!;
+  const middleIndex = Number(middle.dataset.index);
+  const middleTop = middle.getBoundingClientRect().top;
+  const patchedItems = middleItems.map((item, index) => index === middleIndex * 2
+    ? { ...item, id: "updated-middle-user", text: "updated middle question" } : item);
+  await harness.render(patchedItems, { geometrySessionKey: "replace-middle" });
+  const replacement = middleScroller.querySelector<HTMLElement>(`[data-index="${middleIndex}"]`);
+  ok(replacement !== middle && replacement?.textContent?.includes("updated middle question")
+    && replacement.classList.contains("transcript__window-item") && Math.abs(replacement.getBoundingClientRect().top - middleTop) <= 4,
+  "an equal-length mid-history replacement during native input cannot reuse the removed key's placement");
+
   const activeItems = [...turns(101), { kind: "user", id: "active-user", text: "active question", historyTurn: 102 } as Item];
   await harness.render(activeItems, { geometrySessionKey: "active", running: true, turnStartAt: Date.now() - 1_000 });
   await harness.settle();

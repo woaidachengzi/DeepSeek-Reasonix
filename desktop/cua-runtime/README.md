@@ -26,6 +26,47 @@ image JSON serialization/pipe/Go decode and final thumbnail validation. They
 exclude SDK capture and model/network waits. Go allocation counters exclude
 the Rust process and cannot establish a whole-application RSS improvement.
 
+## Local macOS latency diagnostic
+
+The separate `Reasonix Cua QA.app` can time the real adapter against its own
+disposable window. Build it with `python3 desktop/qa/computeruse/build_cua_acceptance.py`
+after building the worker. Pass `--output-dir /path/to/fresh-directory` to keep
+an existing QA build and its signature intact. The launch argument
+`--check-local-latency-permissions` reports Accessibility, Screen Recording,
+and event posting without opening a window, requesting a permission, or
+sending input. It cannot be combined with a measurement run.
+
+Launch only the QA bundle, with its existing temporary
+Accessibility and Screen Recording grants, on an unlocked desktop. Close any
+other instance of the QA bundle first. This mode never requests permissions.
+
+```sh
+report_dir=$(mktemp -d)
+open -n -W -a 'desktop/tauri/target/cua-acceptance.noindex/Reasonix Cua QA.app' \
+  --stdout "$report_dir/latency.json" --stderr "$report_dir/diagnostic.log" \
+  --args --measure-local-latency 5 --allow-local-input
+cat "$report_dir/latency.json"
+```
+
+The explicit opt-in allows one actual foreground coordinate click per sample
+(1–10), only on the fixture's own button. Keep the QA window in front and leave
+the pointer and keyboard idle until it exits. The runner takes one warm-up
+observation without input, requires a fresh PNG capture ID and a unique AX
+button with a valid pixel frame for every click, and checks that the fixture's
+own counter advanced exactly once. It stops on loss of focus, refusal, missing
+readback, or timeout; it never retries an uncertain click. Treat only a report
+with `ok:true` as a completed sample series.
+
+The JSON reports each sample and median/max for the full local observe-to-click
+cycle, worker/pipe waits, JSON decode, PNG metadata validation, AX label lookup,
+and click delivery to the fixture callback. The observation wait includes the
+SDK's overlapping window capture and AX walk plus thumbnail/serialization work;
+the label lookup measures local fixture recognition only. These phases are not
+additive: the click callback may fire before the click reply. This runs no
+model, includes no approval wait, and emits no screenshot bytes, element data,
+or coordinates. Use the offline reply/preview benchmarks for transport-only
+comparisons.
+
 ## Build
 
 Requires macOS 14+, Apple Command Line Tools, Rust, Go, Python 3.12+, Node 24 and

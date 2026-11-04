@@ -1,36 +1,47 @@
 import { commitTranscriptWindowRange, type TranscriptWindowItem, type TranscriptWindowRange } from "./transcriptWindowRange";
 
 type PrefixItem = TranscriptWindowItem & { key: string | number | bigint; size: number };
+type TranscriptWindowPrefix<T> = { items: readonly T[]; extent: number; margin: number };
 export const MAX_MOUNTED_COMPLETED_BLOCKS = 40;
 export type TranscriptWindowGeometry<T extends PrefixItem> = {
   range: TranscriptWindowRange<T>;
-  prefix: { items: readonly T[]; extent: number; margin: number };
+  prefix: TranscriptWindowPrefix<T>;
   covered: boolean;
   mode: "full" | "windowed";
   measurementCommitted: boolean;
 };
 
+export function captureTranscriptWindowPrefix<T extends PrefixItem>(
+  measurements: readonly T[], extent: number, margin: number,
+): TranscriptWindowPrefix<T> | null {
+  // TanStack's single-lane view is a lazy Proxy backed by a mutable typed
+  // array. map/every can skip its virtual indices; materialize before owning it.
+  const items = Array.from(measurements, (item) => ({ ...item }));
+  const valid = Number.isFinite(extent) && extent >= 0
+    && (extent === 0 || items.length > 0)
+    && items.every((item, index) => Number.isFinite(item.start) && Number.isFinite(item.end)
+      && Number.isFinite(item.size) && item.size > 0 && Math.abs(item.end - item.start - item.size) <= 0.5
+      && Math.abs(item.start - (items[index - 1]?.end ?? margin)) <= 0.5)
+    && Math.abs((items[items.length - 1]?.end ?? margin) - margin - extent) <= 0.5;
+  return valid ? { items, extent, margin } : null;
+}
+
 /** Own range, prefix, and extent together; third-party cache views are not snapshots. */
 export function commitTranscriptWindowGeometry<T extends PrefixItem>(
-  input: Omit<Parameters<typeof commitTranscriptWindowRange<T>>[0], "previous"> & {
+  input: Omit<Parameters<typeof commitTranscriptWindowRange<T>>[0], "previous" | "measurements"> & {
     previous?: TranscriptWindowGeometry<T>;
     residentCount: number;
     forceFull: boolean;
     scrollHeight?: number;
     measurementCommit?: boolean;
-  },
+  } & ({ measurements: readonly T[]; snapshot?: never } | { measurements?: never; snapshot: TranscriptWindowPrefix<T> | null }),
 ): TranscriptWindowGeometry<T> {
-  // TanStack's single-lane view is a lazy Proxy backed by a mutable typed
-  // array. map/every can skip its virtual indices; materialize before owning it.
-  const items = Array.from(input.measurements, (item) => ({ ...item }));
-  const valid = Number.isFinite(input.totalSize) && input.totalSize >= 0
-    && (input.totalSize === 0 || items.length > 0)
-    && items.every((item, index) => Number.isFinite(item.start) && Number.isFinite(item.end)
-      && Number.isFinite(item.size) && item.size > 0 && Math.abs(item.end - item.start - item.size) <= 0.5
-      && Math.abs(item.start - (items[index - 1]?.end ?? input.scrollMargin)) <= 0.5)
-    && Math.abs((items[items.length - 1]?.end ?? input.scrollMargin) - input.scrollMargin - input.totalSize) <= 0.5;
+  const owned = input.measurements === undefined ? input.snapshot
+    : captureTranscriptWindowPrefix(input.measurements, input.totalSize, input.scrollMargin);
+  const valid = owned != null && owned.extent === input.totalSize && owned.margin === input.scrollMargin;
+  const items = valid ? owned.items : [];
   const previous = input.previous;
-  let prefix = valid ? { items, extent: input.totalSize, margin: input.scrollMargin }
+  let prefix = valid ? owned
     : previous?.range.structureRevision === input.structureRevision ? previous.prefix : { items: [], extent: 0, margin: 0 };
   // An adapter-approved batch is a before-paint transaction. Retaining the
   // older prefix would defer safe offscreen growth until native travel brings
