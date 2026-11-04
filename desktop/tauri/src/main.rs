@@ -4387,11 +4387,6 @@ fn setup_preview(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>>
         .find(|config| config.label == "main")
         .ok_or_else(|| std::io::Error::other("main window configuration missing"))?
         .clone();
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
-    if let Some(fixture) = terminal_fixture {
-        main_config.data_directory = Some(fixture.webview_directory());
-        app.manage(fixture);
-    }
     #[cfg(all(target_os = "macos", not(debug_assertions)))]
     {
         main_config.url = ui_origin::webview_url(app.handle()).map_err(std::io::Error::other)?;
@@ -4399,6 +4394,14 @@ fn setup_preview(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>>
     // Keep the established dev-server URL on development builds.
     let _ = &mut main_config;
     let main_builder = tauri::WebviewWindowBuilder::from_config(app, &main_config)?;
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    let main_builder = if let Some(fixture) = terminal_fixture {
+        let builder = main_builder.data_directory(fixture.webview_directory());
+        app.manage(fixture);
+        builder
+    } else {
+        main_builder
+    };
     #[cfg(all(target_os = "macos", not(debug_assertions)))]
     let main_builder = {
         let origin = app.state::<ui_origin::PreviewUiOrigin>().inner().clone();
