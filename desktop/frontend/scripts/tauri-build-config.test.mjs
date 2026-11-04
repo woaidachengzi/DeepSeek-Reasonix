@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { resolveMacOSProductName } from "./tauri-build-config.mjs";
+import { resolveMacOSProductName, resolveRustPtyBuild } from "./tauri-build-config.mjs";
 
 test("signature verification follows the actual build flavor and config order", () => {
   const directory = mkdtempSync(join(tmpdir(), "reasonix-build-config-"));
@@ -26,4 +27,16 @@ test("signature verification follows the actual build flavor and config order", 
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test("Rust PTY pilot is an explicit, native macOS-only build with a separate app identity", () => {
+  const mac = "aarch64-apple-darwin";
+  const linux = "x86_64-unknown-linux-gnu";
+  assert.equal(resolveRustPtyBuild([], "darwin", mac), null);
+  assert.equal(resolveRustPtyBuild(["--config", "tauri.cua.conf.json"], "darwin", mac), null);
+  assert.throws(() => resolveRustPtyBuild(["--rust-pty"], "linux", linux), /native macOS/);
+  assert.throws(() => resolveRustPtyBuild(["--rust-pty", "--target", "x86_64-pc-windows-msvc"], "darwin", mac));
+  const args = resolveRustPtyBuild(["--rust-pty"], "darwin", mac);
+  const directory = fileURLToPath(new URL("../../tauri/", import.meta.url));
+  assert.equal(resolveMacOSProductName(directory, args), "Reasonix Tauri PTY Pilot");
 });

@@ -1,0 +1,72 @@
+# Desktop terminal Rust pilot
+
+The macOS pilot moves PTY execution into an optional, separately signed Rust
+worker. The Go bridge still selects the approved shell, working directory, and
+sanitized environment, and owns session authorization, request idempotence,
+terminal limits, output offsets, and the event stream. Wails still uses its
+existing Go backend. A bridge chooses the backend at startup. An explicit
+Rust selection requires the exact worker beside that bridge; it does not
+replay requests through Go on failure.
+
+The private worker exchanges raw terminal bytes on stdin and stdout. Separate
+inherited pipes carry the start, resize, and exit records. The worker launches
+one controlling PTY, monitors control-pipe loss even during backpressure, and
+reaps its own shell. Terminal bytes still go through the same output buffer and
+display contract. The startup request is never sent on the HTTP or WebView
+interface.
+
+## Compare both backends
+
+From the repository root, build the two executables into an empty directory:
+
+```sh
+fixture=$(mktemp -d)
+cargo build --locked --offline --release \
+  --manifest-path desktop/terminal-runtime/Cargo.toml --target-dir "$fixture/cargo"
+cp "$fixture/cargo/release/reasonix-terminal-runtime" "$fixture/"
+go build -o "$fixture/reasonix-desktop-bridge" ./cmd/reasonix-desktop-bridge
+for backend in go rust; do
+  REASONIX_TERMINAL_BRIDGE_TEST_BIN="$fixture/reasonix-desktop-bridge" \
+    REASONIX_TERMINAL_TEST_BACKEND="$backend" \
+    cargo test --locked --manifest-path desktop/tauri/Cargo.toml \
+    terminal::tests::actual_bridge_pty_end_to_end -- --ignored
+done
+REASONIX_TERMINAL_TEST_RUST_WORKER_BIN="$fixture/reasonix-terminal-runtime" \
+  go test ./internal/terminalprocess -run '^$' -bench '^BenchmarkTerminalProcess$' \
+  -benchmem -benchtime=30x -count=5
+```
+
+The host integration test uses a fresh profile, a real shell, and the same
+requests for both backends. It checks process parentage, resize, request
+deduplication, session isolation, model replacement, close, and signed exit
+codes. The benchmark measures spawn, terminal readiness and close together,
+and separately measures a single byte round trip to a warm PTY. The Rust arm
+includes the worker transport. These timings exclude xterm rendering.
+
+On Apple Silicon, both real backends passed the client integration test and
+the Go controller's model, settings, and failed-rebuild retention tests. The
+Rust path also passed 20 race runs of the worker adapter tests. Closing a
+backpressured Darwin PTY signals the owned process group, releases the master,
+and then waits for reaping. Keeping the master open while waiting sometimes
+left the shell stuck in exit with unread output. Killing the Go owner in the
+isolated fixture closed the worker's control pipe and reaped the owned shell
+and its child. Forcibly killing the worker itself can bypass its cleanup, and
+the adapter reports uncertainty in that case.
+
+Five serial alternating pairs, after discarding a warm-up pair, measured 40
+spawn/ready/close operations and 600 byte round trips per backend in each pair.
+
+| Synthetic PTY path | Go median | Rust worker median |
+| --- | ---: | ---: |
+| Spawn, readiness and close | 6.42 ms | 16.08 ms |
+| Warm single-byte round trip | 8.85 µs | 21.93 µs |
+
+This comparison supports keeping the Go default. The separate worker provides
+a migration boundary at the cost of another process and pipe transport.
+
+The [optional pilot package](../../desktop/tauri/README.md#macos-rust-pty-试点)
+has a separate bundle identity. Run the native integrated terminal smoke with
+`--backend rust` to pass the opt-in to its owned test app. Keep the Go default
+until shutdown, fault handling, and real Linux PTY and Windows ConPTY runs
+have their own results. Removing the terminal HTTP/SSE route belongs to the
+next phase, once Rust owns the terminal lifecycle and its output recovery.

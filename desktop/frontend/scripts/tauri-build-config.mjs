@@ -1,6 +1,17 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
+export function resolveRustPtyBuild(args, hostPlatform, hostTriple) {
+  if (!args.includes("--rust-pty")) return null;
+  if (args.length !== 1) {
+    throw new Error("--rust-pty selects the complete PTY pilot configuration and cannot be combined with other Tauri arguments");
+  }
+  if (hostPlatform !== "darwin" || !["aarch64-apple-darwin", "x86_64-apple-darwin"].includes(hostTriple)) {
+    throw new Error("--rust-pty requires a native macOS build host");
+  }
+  return ["--config", "tauri.cua.conf.json", "--config", "tauri.cua.rust-pty.conf.json"];
+}
+
 // Mirror the JSON build flavors used in this repository, in Tauri merge order.
 // Fail closed on unsupported syntax instead of verifying an old Preview app.
 export function resolveMacOSProductName(directory, args) {

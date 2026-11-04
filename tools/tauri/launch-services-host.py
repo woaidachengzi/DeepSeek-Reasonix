@@ -33,6 +33,11 @@ def owned_terminal_shell_environment(phase, root, env):
                 "ZDOTDIR": str(root / "home")}
     if any(env.get(name) != value for name, value in expected.items()):
         raise ValueError("integrated terminal startup environment is not runner-owned")
+    key = "REASONIX_DESKTOP_TERMINAL_BACKEND"
+    if key in env:
+        if env[key] != "rust":
+            raise ValueError("unknown integrated terminal pilot backend")
+        expected[key] = "rust"
     return expected
 
 

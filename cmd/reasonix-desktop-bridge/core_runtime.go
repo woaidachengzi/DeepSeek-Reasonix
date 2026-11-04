@@ -53,9 +53,10 @@ var ErrKnownSessionDeleted = fmt.Errorf("%w: session was deleted", desktopbridge
 // opens a session. It lives with the host because the layering rule keeps
 // internal/desktopbridge free of boot and control imports.
 type controllerFactory struct {
-	base        boot.Options
-	events      *desktopbridge.EventStream
-	ownedEvents *desktopbridge.OwnedEventStream
+	base          boot.Options
+	events        *desktopbridge.EventStream
+	ownedEvents   *desktopbridge.OwnedEventStream
+	startTerminal desktopterminal.ProcessStarter
 }
 
 func newControllerFactory(events *desktopbridge.EventStream) *controllerFactory {
@@ -186,7 +187,7 @@ func (f *controllerFactory) Open(ctx context.Context, request desktopbridge.Open
 		return nil, errors.Join(err, lifecycleSink.Close())
 	}
 	initializeBridgeApproval(controller, request.SessionID)
-	runtime := &controllerRuntime{controller: controller, sessionID: request.SessionID, lifecycleSink: lifecycleSink, effort: selectedBridgeEffort(opts), terminalEvents: f.events, liveCompactRatio: liveCompactRatio}
+	runtime := &controllerRuntime{controller: controller, sessionID: request.SessionID, lifecycleSink: lifecycleSink, effort: selectedBridgeEffort(opts), terminalEvents: f.events, startTerminal: f.startTerminal, liveCompactRatio: liveCompactRatio}
 	if err := persistBridgeReasoning(controller, runtime.effort); err != nil {
 		controller.Close()
 		return nil, errors.Join(err, lifecycleSink.Close())
@@ -506,6 +507,7 @@ type controllerRuntime struct {
 	terminalsClosed     bool
 	terminalCreating    int
 	terminalEvents      *desktopbridge.EventStream
+	startTerminal       desktopterminal.ProcessStarter
 	replacementMu       sync.Mutex
 	replacementRollback func() error
 }

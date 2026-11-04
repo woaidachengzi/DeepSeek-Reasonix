@@ -265,6 +265,7 @@ func runWithContext(ctx context.Context, cfg config, token string) (runErr error
 	defer ownedEvents.Close()
 	factory := newControllerFactory(events)
 	factory.ownedEvents = ownedEvents
+	factory.startTerminal = configuredTerminalStarter()
 	manager := desktopbridge.NewRuntimePool(factory)
 	defer func() {
 		if err := manager.Shutdown(); err != nil {

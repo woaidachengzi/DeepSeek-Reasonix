@@ -99,6 +99,12 @@ class NativeTerminalGates(unittest.TestCase):
         expected = {"SHELL": "/bin/sh", "ENV": "/dev/null", "BASH_ENV": "/dev/null", "ZDOTDIR": str(root / "home")}
         self.assertEqual(launcher.owned_terminal_shell_environment("ui-integrated-terminal", root, {**expected, "PRIVATE_SENTINEL": "not-forwarded"}), expected)
         self.assertEqual(launcher.owned_terminal_shell_environment("ui-image-paste", root, expected), {})
+        pilot = {**expected, "REASONIX_DESKTOP_TERMINAL_BACKEND": "rust"}
+        self.assertEqual(launcher.owned_terminal_shell_environment("ui-integrated-terminal", root, pilot), pilot)
+        self.assertEqual(launcher.owned_terminal_shell_environment("ui-image-paste", root, pilot), {})
+        with self.assertRaises(ValueError):
+            launcher.owned_terminal_shell_environment("ui-integrated-terminal", root,
+                                                      {**pilot, "REASONIX_DESKTOP_TERMINAL_BACKEND": "other"})
         for key in expected:
             with self.subTest(key=key), self.assertRaises(ValueError):
                 launcher.owned_terminal_shell_environment("ui-integrated-terminal", root, {**expected, key: "/foreign"})

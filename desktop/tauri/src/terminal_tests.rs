@@ -388,6 +388,8 @@ fn actual_bridge_pty_end_to_end() {
     };
     let binary = std::env::var_os("REASONIX_TERMINAL_BRIDGE_TEST_BIN")
         .expect("explicit test sidecar required");
+    let backend = std::env::var("REASONIX_TERMINAL_TEST_BACKEND").unwrap_or_else(|_| "go".into());
+    assert!(matches!(backend.as_str(), "go" | "rust"));
     let profile = tempfile::tempdir().unwrap();
     let home = profile.path().join("home");
     let project = profile.path().join("project");
@@ -407,6 +409,7 @@ fn actual_bridge_pty_end_to_end() {
         .env("REASONIX_STATE_HOME", profile.path())
         .env("REASONIX_CACHE_HOME", profile.path().join("cache"))
         .env("REASONIX_CREDENTIALS_STORE", "file")
+        .env("REASONIX_DESKTOP_TERMINAL_BACKEND", &backend)
         .env("SHELL", "/bin/sh")
         .env("ENV", "")
         .env("BASH_ENV", "")
@@ -509,6 +512,56 @@ fn actual_bridge_pty_end_to_end() {
         })
         .expect("PID printed by the owned shell");
     assert!(pid.parse::<u32>().unwrap() > 1);
+    let parent_of = |pid: &str| {
+        let result = Command::new("/bin/ps")
+            .args(["-p", pid, "-o", "ppid="])
+            .output()
+            .expect("read owned terminal process parent");
+        assert!(result.status.success(), "owned terminal process is absent");
+        String::from_utf8(result.stdout).unwrap().trim().to_owned()
+    };
+    let bridge_pid = bridge.child.id().to_string();
+    let shell_parent = parent_of(&pid);
+    if backend == "rust" {
+        assert_ne!(
+            shell_parent, bridge_pid,
+            "Rust backend silently used Go PTY"
+        );
+        assert_eq!(parent_of(&shell_parent), bridge_pid);
+    } else {
+        assert_eq!(shell_parent, bridge_pid);
+    }
+    // Production uses a runtime pool. Selecting another chat keeps the old
+    // owned shell alive, without accepting its terminal ID under a new owner.
+    client
+        .request::<Value>(
+            "POST",
+            "/v1/sessions:switch",
+            Some(json!({"sessionId":"rust-terminal-other","workspaceRoot":project})),
+            Some("switch-other-terminal-owner"),
+        )
+        .unwrap();
+    assert!(client
+        .input(InputRequest {
+            session_id: "rust-terminal-other".into(),
+            terminal_id: id.clone(),
+            request_id: "foreign-terminal-input".into(),
+            data: STANDARD.encode(b"printf 'foreign-input-must-not-execute'\n"),
+        })
+        .is_err());
+    let retained = read();
+    assert!(
+        String::from_utf8_lossy(&STANDARD.decode(&retained.data).unwrap())
+            .contains(&format!("owned-shell:{pid}"))
+    );
+    client
+        .request::<Value>(
+            "POST",
+            "/v1/sessions:switch",
+            Some(json!({"sessionId":"rust-terminal-owned","workspaceRoot":project})),
+            Some("switch-back-terminal-owner"),
+        )
+        .unwrap();
     client
         .rename(RenameRequest {
             session_id: "rust-terminal-owned".into(),

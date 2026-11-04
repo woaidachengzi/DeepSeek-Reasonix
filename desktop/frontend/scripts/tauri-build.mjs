@@ -1,9 +1,9 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveBuildRunner, resolveBuildTarget, resolveBundleDirectory } from "./tauri-build-target.mjs";
-import { resolveMacOSProductName } from "./tauri-build-config.mjs";
+import { resolveMacOSProductName, resolveRustPtyBuild } from "./tauri-build-config.mjs";
 
 const scriptDirectory = dirname(fileURLToPath(import.meta.url));
 const repositoryRoot = resolve(scriptDirectory, "../../..");
@@ -27,14 +27,47 @@ if (hostTriple.status !== 0 || !hostTriple.stdout.trim()) {
   throw new Error("could not determine the Rust host target triple");
 }
 
-const bundleArguments = process.argv.slice(2);
-if (bundleArguments[0] === "--") bundleArguments.shift();
-const { target: requestedTarget, windows: windowsBuild, extension, goEnv } = resolveBuildTarget(bundleArguments, hostTriple.stdout.trim());
+const rawArguments = process.argv.slice(2);
+if (rawArguments[0] === "--") rawArguments.shift();
+const nativeTarget = hostTriple.stdout.trim();
+const rustPtyArguments = resolveRustPtyBuild(rawArguments, process.platform, nativeTarget);
+const bundleArguments = rustPtyArguments ?? rawArguments;
+const { target: requestedTarget, windows: windowsBuild, extension, goEnv } = resolveBuildTarget(bundleArguments, nativeTarget);
 const bridgeBinary = join(
   sidecarDirectory,
   `reasonix-desktop-bridge-${requestedTarget}${extension}`,
 );
 mkdirSync(sidecarDirectory, { recursive: true });
+if (rustPtyArguments) {
+  const workerDirectory = join(repositoryRoot, "desktop", "terminal-runtime");
+  const workerTarget = join(workerDirectory, "target");
+  const workerCargoArgs = ["--manifest-path", join(workerDirectory, "Cargo.toml"), "--locked", "--offline"];
+  const workerMetadata = spawnSync("cargo", [
+    "metadata", ...workerCargoArgs, "--format-version", "1", "--filter-platform", requestedTarget,
+  ], { cwd: repositoryRoot, encoding: "utf8" });
+  if (workerMetadata.error) throw workerMetadata.error;
+  if (workerMetadata.status !== 0) throw new Error(`Could not resolve locked PTY worker dependencies: ${workerMetadata.stderr.trim()}`);
+  // The pilot ships the Cua edition's existing notices. Refuse to package a
+  // newly pinned worker dependency until those notices cover that exact crate.
+  const noticesPath = join(repositoryRoot, "desktop", "cua-runtime", "generated-notices", "dependency-index.json");
+  const notices = JSON.parse(readFileSync(noticesPath, "utf8"));
+  if (notices.target !== requestedTarget) throw new Error("Build the Cua notices for the PTY pilot's macOS target first");
+  const covered = new Set(notices.dependencies.map(({ name, version }) => `${name}@${version}`));
+  for (const dependency of JSON.parse(workerMetadata.stdout).packages) {
+    if (dependency.source && !covered.has(`${dependency.name}@${dependency.version}`)) {
+      throw new Error(`Cua notices do not cover the PTY worker dependency ${dependency.name}@${dependency.version}`);
+    }
+  }
+  const workerBuild = spawnSync("cargo", [
+    "build", ...workerCargoArgs, "--target-dir", workerTarget, "--target", requestedTarget, "--release", "--bin", "reasonix-terminal-runtime",
+  ], { cwd: repositoryRoot, stdio: "inherit" });
+  if (workerBuild.error) throw workerBuild.error;
+  if (workerBuild.status !== 0) process.exit(workerBuild.status ?? 1);
+  copyFileSync(
+    join(workerTarget, requestedTarget, "release", "reasonix-terminal-runtime"),
+    join(sidecarDirectory, `reasonix-terminal-runtime-${requestedTarget}`),
+  );
+}
 const bridgeBuild = spawnSync("go", ["build", "-trimpath", "-o", bridgeBinary, "./cmd/reasonix-desktop-bridge"], {
   cwd: repositoryRoot,
   env: { ...process.env, ...goEnv },
@@ -65,7 +98,10 @@ const placeholderBytes = existsSync(frontendPlaceholder) ? readFileSync(frontend
 const macOSBuild = requestedTarget.endsWith("-apple-darwin");
 const macOSProductName = macOSBuild ? resolveMacOSProductName(tauriDirectory, bundleArguments) : null;
 const adHocMacOSBuild = macOSBuild && !process.env.APPLE_SIGNING_IDENTITY;
-const bundleDirectory = resolveBundleDirectory(tauriDirectory, bundleArguments, requestedTarget, process.env.CARGO_TARGET_DIR);
+const cargoTargetDirectory = rustPtyArguments
+  ? process.env.CARGO_TARGET_DIR || join(tauriDirectory, "target", "terminal-pty-pilot.noindex")
+  : process.env.CARGO_TARGET_DIR;
+const bundleDirectory = resolveBundleDirectory(tauriDirectory, bundleArguments, requestedTarget, cargoTargetDirectory);
 // Keep development bundles out of app search. The compatibility alias retains
 // Tauri's normal output path; the actual directory is excluded by Spotlight.
 if (macOSBuild) {
@@ -90,6 +126,7 @@ const tauri = spawnSync(process.execPath, [tauriBinary, "build", ...bundleArgume
     ...process.env,
     REASONIX_PREVIEW_COMMIT: previewCommit,
     REASONIX_PREVIEW_DIRTY: previewDirty ? "1" : "0",
+    ...(rustPtyArguments ? { CARGO_TARGET_DIR: cargoTargetDirectory } : {}),
     ...(adHocMacOSBuild ? { APPLE_SIGNING_IDENTITY: "-" } : {}),
   },
   stdio: "inherit",
@@ -105,6 +142,10 @@ if (tauri.status !== 0) process.exit(tauri.status ?? 1);
 // ad-hoc signing; official builds keep their Developer ID signature.
 if (macOSBuild) {
   const appBundle = join(bundleDirectory, "macos", `${macOSProductName}.app`);
+  if (rustPtyArguments) {
+    const worker = lstatSync(join(appBundle, "Contents", "MacOS", "reasonix-terminal-runtime"));
+    if (!worker.isFile() || !(worker.mode & 0o111)) throw new Error("Signed PTY pilot is missing its executable worker");
+  }
   const signing = spawnSync("codesign", ["--verify", "--deep", "--strict", appBundle], {
     stdio: "inherit",
   });

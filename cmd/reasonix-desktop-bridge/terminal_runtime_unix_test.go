@@ -20,7 +20,20 @@ import (
 	"time"
 
 	"reasonix/internal/desktopbridge"
+	"reasonix/internal/terminalprocess"
 )
+
+// The production worker is injected below the Go manager. Run the same
+// ownership and recovery assertions against either backend.
+func terminalPTYTestFactory(events *desktopbridge.EventStream) *controllerFactory {
+	factory := newControllerFactory(events)
+	if worker := os.Getenv("REASONIX_TERMINAL_TEST_RUST_WORKER_BIN"); worker != "" {
+		factory.startTerminal = func(spec terminalprocess.Spec) (terminalprocess.Process, error) {
+			return terminalprocess.StartRustWorker(spec, worker)
+		}
+	}
+	return factory
+}
 
 func TestActualControllerTerminalHTTPPTYSwitchAndShutdown(t *testing.T) {
 	profile, home := t.TempDir(), t.TempDir()
@@ -29,7 +42,7 @@ func TestActualControllerTerminalHTTPPTYSwitchAndShutdown(t *testing.T) {
 		t.Setenv(key, value)
 	}
 	events := desktopbridge.NewEventStream(128)
-	manager := desktopbridge.NewRuntimeManager(newControllerFactory(events))
+	manager := desktopbridge.NewRuntimeManager(terminalPTYTestFactory(events))
 	t.Cleanup(func() { _ = manager.Shutdown() })
 	if _, err := manager.Open(context.Background(), desktopbridge.OpenRequest{SessionID: "terminal-global"}); err != nil {
 		t.Fatal(err)
@@ -216,7 +229,7 @@ no_proxy = true
 		t.Fatal(err)
 	}
 	events := desktopbridge.NewEventStream(512)
-	factory := &terminalRebuildGateFactory{controllerFactory: newControllerFactory(events)}
+	factory := &terminalRebuildGateFactory{controllerFactory: terminalPTYTestFactory(events)}
 	manager := desktopbridge.NewRuntimeManager(factory)
 	t.Cleanup(func() { _ = manager.Shutdown() })
 	ctx := context.Background()

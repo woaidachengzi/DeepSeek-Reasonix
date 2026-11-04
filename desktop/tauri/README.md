@@ -182,6 +182,25 @@ pnpm tauri:build
 构建，非 Windows 主机的 Windows 交叉构建使用 cargo-xwin。后者仍需 Windows 原生验收，
 不能把交叉编译通过当作平台支持已验证。
 
+### macOS Rust PTY 试点
+
+macOS Rust PTY 试点使用独立的应用标识和打包目录。依赖缓存就绪后，在仓库根目录运行：
+
+```bash
+pnpm --dir desktop/frontend tauri:build:cua --rust-pty
+```
+
+应用位于 `desktop/tauri/target/terminal-pty-pilot.noindex/release/bundle/macos/Reasonix Tauri PTY Pilot.app`。
+要在试点应用启动时选择 Rust 执行层，从终端启动：
+
+```bash
+env -u REASONIX_HOME -u REASONIX_STATE_HOME -u REASONIX_CACHE_HOME \
+  REASONIX_DESKTOP_TERMINAL_BACKEND=rust \
+  "desktop/tauri/target/terminal-pty-pilot.noindex/release/bundle/macos/Reasonix Tauri PTY Pilot.app/Contents/MacOS/reasonix-tauri"
+```
+
+省略环境变量并重启应用会使用默认的 Go 后端。
+
 ### 构建 Linux 测试包
 
 在配置好 WebKitGTK 4.1、GTK3、AppIndicator、D-Bus 开发库的同架构 GNU Linux 上执行：

@@ -219,9 +219,12 @@ def main():
     parser.add_argument('--source', type=Path, help='existing clean checkout at the pinned revision')
     parser.add_argument('--bundle', action='store_true', help='also build the native Cua desktop packages')
     parser.add_argument('--bundles', choices=['deb', 'appimage', 'deb,appimage'], default='deb,appimage', help='Linux package selection')
+    parser.add_argument('--rust-pty', action='store_true', help='build the isolated macOS Rust PTY pilot app')
     args = parser.parse_args()
     target = output(['rustc', '--print', 'host-tuple'])
     linux = target in ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu')
+    if args.rust_pty and (not args.bundle or linux):
+        parser.error('--rust-pty requires --bundle and a native macOS host')
     if not linux and target not in ('x86_64-apple-darwin', 'aarch64-apple-darwin'):
         raise RuntimeError('Cua desktop packages require a native macOS or x64/ARM64 GNU Linux build host')
     if f'const cuaSourceRevision = "{PIN["revision"]}"' not in (ROOT / 'internal/computeruse/cua_runtime.go').read_text():
@@ -243,6 +246,8 @@ def main():
         bundle_args = ['--config', 'tauri.cua.conf.json']
         if linux:
             bundle_args = ['--config', 'tauri.cua.linux.conf.json', '--target', target, '--bundles', args.bundles]
+        elif args.rust_pty:
+            bundle_args = ['--rust-pty']
         run(['node', ROOT / 'desktop/frontend/scripts/tauri-build.mjs', *bundle_args], cwd=ROOT / 'desktop/frontend')
 
 

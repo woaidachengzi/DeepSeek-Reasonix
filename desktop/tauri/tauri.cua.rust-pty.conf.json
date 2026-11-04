@@ -1,0 +1,12 @@
+{
+  "productName": "Reasonix Tauri PTY Pilot",
+  "identifier": "io.reasonix.desktop.terminal-pilot",
+  "bundle": {
+    "targets": ["app"],
+    "externalBin": [
+      "binaries/reasonix-desktop-bridge",
+      "binaries/reasonix-cua-runtime",
+      "binaries/reasonix-terminal-runtime"
+    ]
+  }
+}

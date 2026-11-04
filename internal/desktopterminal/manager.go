@@ -57,15 +57,26 @@ type Manager struct {
 	closing   int
 	order     []string
 	terminals map[string]*terminal
-	start     func(terminalprocess.Spec) (terminalprocess.Process, error)
+	start     ProcessStarter
 }
 
+// ProcessStarter is chosen by the desktop host at startup. The manager still
+// owns all admission, session identity, and output policy.
+type ProcessStarter func(terminalprocess.Spec) (terminalprocess.Process, error)
+
 func New(root, sessionID string, events *desktopbridge.EventStream) (*Manager, error) {
+	return NewWithProcessStarter(root, sessionID, events, nil)
+}
+
+func NewWithProcessStarter(root, sessionID string, events *desktopbridge.EventStream, start ProcessStarter) (*Manager, error) {
 	root, err := canonicalDir(root)
 	if err != nil || strings.TrimSpace(sessionID) == "" {
 		return nil, desktopbridge.ErrTerminalUnavailable
 	}
-	return &Manager{root: root, sessionID: sessionID, events: events, terminals: make(map[string]*terminal), start: terminalprocess.Start}, nil
+	if start == nil {
+		start = terminalprocess.Start
+	}
+	return &Manager{root: root, sessionID: sessionID, events: events, terminals: make(map[string]*terminal), start: start}, nil
 }
 
 // MatchesOwner checks actual backend identity before same-session transfer.
