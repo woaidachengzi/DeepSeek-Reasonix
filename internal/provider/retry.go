@@ -292,6 +292,10 @@ func readErrorBody(resp *http.Response) []byte {
 // failures are not retried (the model has already emitted tokens).
 func SendWithRetry(ctx context.Context, httpClient *http.Client, opts SendOptions, newReq func(context.Context) (*http.Request, error)) (*http.Response, error) {
 	notify := retryNotifyFromContext(ctx)
+	timing := wireModelTimingOf(ctx)
+	if timing != nil {
+		timing.prepared(ctx, nil)
+	}
 	identity := RequestIdentity{Provider: opts.Provider, DisplayName: opts.ProviderDisplayName, Protocol: opts.Protocol}
 	var lastErr error
 	var retryAfter time.Duration
@@ -307,20 +311,65 @@ func SendWithRetry(ctx context.Context, httpClient *http.Client, opts SendOption
 			if notify != nil {
 				notify(RetryInfo{Attempt: attempt, Max: MaxRetries, Delay: delay, Err: lastErr})
 			}
+			var waitStart time.Time
+			if timing != nil {
+				waitStart = time.Now()
+			}
 			select {
 			case <-ctx.Done():
+				if timing != nil {
+					sample := timing.sample("http_retry_wait", waitStart, attempt+1)
+					sample.Outcome = "cancelled"
+					timing.observe(sample)
+				}
 				return nil, ctx.Err()
 			case <-time.After(delay):
+			}
+			if timing != nil {
+				timing.observe(timing.sample("http_retry_wait", waitStart, attempt+1))
 			}
 		}
 		retryAfter = 0
 
+		var buildStart time.Time
+		if timing != nil {
+			buildStart = time.Now()
+		}
 		req, err := newReq(ctx)
 		if err != nil {
+			if timing != nil {
+				sample := timing.sample("http_request_build", buildStart, attempt+1)
+				sample.Outcome = timingOutcome(ctx, err)
+				timing.observe(sample)
+			}
 			return nil, &RequestFailure{Identity: identity, Operation: "build request", Err: err}
+		}
+		var trace *traceOffsets
+		var buildUS int64
+		if timing != nil {
+			buildUS = time.Since(buildStart).Microseconds()
+			trace = &traceOffsets{start: time.Now()}
+			req = trace.request(req)
 		}
 		recordRequestAttempt(ctx)
 		resp, err := httpClient.Do(req)
+		if trace != nil {
+			headersAt := time.Now()
+			sample := timing.sample("http_attempt", trace.start, attempt+1)
+			sample.ElapsedUS = headersAt.Sub(trace.start).Microseconds()
+			sample.RequestBuildUS = &buildUS
+			sample.Outcome = timingOutcome(ctx, err)
+			trace.fill(&sample)
+			if resp != nil {
+				sample.Status = resp.StatusCode
+				if err == nil && resp.StatusCode == http.StatusOK {
+					timing.headersAt, timing.httpIndex = headersAt, attempt+1
+				} else if sample.Outcome == "ok" {
+					sample.Outcome = "http_status"
+				}
+			}
+			timing.observe(sample)
+		}
 		if err != nil {
 			if !transientErr(err) {
 				return nil, &RequestFailure{Identity: identity, Operation: "request failed", Err: err}
@@ -332,7 +381,16 @@ func SendWithRetry(ctx context.Context, httpClient *http.Client, opts SendOption
 			return resp, nil
 		}
 
+		var errorBodyStart time.Time
+		if timing != nil {
+			errorBodyStart = time.Now()
+		}
 		msg := readErrorBody(resp)
+		if timing != nil {
+			sample := timing.sample("http_error_body", errorBodyStart, attempt+1)
+			sample.Status = resp.StatusCode
+			timing.observe(sample)
+		}
 		retryAfter = parseRetryAfter(resp)
 		if quota := QuotaErrorFromResponseWithIdentity(opts.Provider, opts.ProviderDisplayName, opts.Protocol, resp.StatusCode, string(msg)); quota != nil {
 			return nil, quota

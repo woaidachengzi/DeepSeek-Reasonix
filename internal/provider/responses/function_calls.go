@@ -115,7 +115,9 @@ func (c *client) completeFunctionItem(ctx context.Context, out chan<- provider.C
 }
 
 func emitFunctionCall(ctx context.Context, out chan<- provider.Chunk, call *streamedCall) bool {
-	return sendChunk(ctx, out, provider.Chunk{Type: provider.ChunkToolCall, ToolCall: &provider.ToolCall{ID: call.id, Name: call.name, Arguments: call.arguments}})
+	chunk := provider.Chunk{Type: provider.ChunkToolCall, ToolCall: &provider.ToolCall{ID: call.id, Name: call.name, Arguments: call.arguments}}
+	provider.ObserveWireModelChunk(ctx, chunk)
+	return sendChunk(ctx, out, chunk)
 }
 
 func equivalentArguments(a, b string) bool {

@@ -47,6 +47,7 @@ func (a *Agent) samplingDeadline(ctx context.Context) (context.Context, context.
 func (a *Agent) streamWithSamplingRecovery(parent context.Context, turn int) (terminal streamedTurn) {
 	ctx, cancel, limit := a.samplingDeadline(parent)
 	defer cancel()
+	ctx = provider.WithModelTimingRound(ctx)
 	state := samplingRecoveryState{}
 	defer func() {
 		if limit.Wall > 0 && errors.Is(terminal.err, context.DeadlineExceeded) && parent.Err() == nil {
@@ -249,6 +250,9 @@ func (a *Agent) waitSamplingRetry(ctx context.Context, s *samplingRecoveryState,
 	}
 	a.svc.sink.Emit(event.Event{Kind: event.Retrying, RetryAttempt: attempt, RetryMax: maxStreamRecoveries, RetryScope: event.RetryScopeStream, Recovery: status})
 	s.waited += delay
+	if finish := provider.BeginModelRetryTiming(provider.WithModelTimingAttempt(ctx, id)); finish != nil {
+		defer func() { finish(ctx.Err()) }()
+	}
 	if !waiting && failure.RetryAfter <= base {
 		return streamRetrySleep(ctx, attempt)
 	}

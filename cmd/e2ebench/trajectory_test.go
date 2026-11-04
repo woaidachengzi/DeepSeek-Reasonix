@@ -15,7 +15,8 @@ func TestSummarizeTrajectoryAttributesTimeAndSkipsTruncatedTail(t *testing.T) {
 		`{"schema_version":1,"seq":3,"ts":2000,"event":{"kind":"tool_result","tool":{"name":"bash","durationMs":400}}}`,
 		`{"schema_version":1,"seq":4,"ts":2500,"event":{"kind":"tool_result","tool":{"name":"grep","durationMs":300,"parentId":"task-1"}}}`,
 		`{"schema_version":1,"seq":5,"ts":4000,"event":{"kind":"turn_done"}}`,
-		`{"schema_version":1,"seq":6,"ts":4100,"event":{"kind":"tool_res`, // killed mid-write
+		`{"schema_version":1,"seq":6,"ts":4100,"model_timing":{"stage":"stream_end","elapsed_us":20000}}`, // late auxiliary request
+		`{"schema_version":1,"seq":7,"ts":4200,"event":{"kind":"tool_res`,                                 // killed mid-write
 	}
 	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o644); err != nil {
 		t.Fatalf("write fixture: %v", err)

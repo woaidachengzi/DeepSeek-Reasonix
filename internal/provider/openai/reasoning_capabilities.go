@@ -13,7 +13,7 @@ func (c *client) ReasoningReplayCapabilities() provider.ReasoningReplayCapabilit
 	return provider.ReasoningReplayCapabilities{Format: "chat-completions", EmptyFallback: fallback}
 }
 
-func emitChatReasoning(ctx context.Context, out chan<- provider.Chunk, content *string, fallback string) (bool, error) {
+func emitChatReasoning(ctx context.Context, send func(provider.Chunk) bool, content *string, fallback string) (bool, error) {
 	text := fallback
 	if content != nil && *content != "" {
 		text = *content
@@ -25,7 +25,7 @@ func emitChatReasoning(ctx context.Context, out chan<- provider.Chunk, content *
 	if text == "" {
 		chunk.ReasoningState = provider.ReasoningEmpty
 	}
-	if !sendChunk(ctx, out, chunk) {
+	if !send(chunk) {
 		return text != "", ctx.Err()
 	}
 	return text != "", nil

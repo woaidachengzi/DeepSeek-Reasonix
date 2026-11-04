@@ -69,7 +69,10 @@ func (a *Agent) streamProviderRequest(ctx context.Context, req provider.Request)
 // Output budgets are resolved only here and never change the compact_ratio
 // trigger. Physical overflow gets one bounded recovery preflight; over-ceiling
 // input may need up to four summaries before a later preflight can resume.
-func (a *Agent) prepareSamplingRequest(ctx context.Context) (samplingRequest, error) {
+func (a *Agent) prepareSamplingRequest(ctx context.Context) (_ samplingRequest, prepErr error) {
+	if finish := provider.BeginModelContextTiming(ctx); finish != nil {
+		defer func() { finish(prepErr) }()
+	}
 	frozen, err := a.buildSamplingRequest(ctx, CompactionTriggerPressure)
 	if err != nil {
 		return samplingRequest{}, err

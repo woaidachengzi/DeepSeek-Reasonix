@@ -10,6 +10,7 @@ import (
 
 	"reasonix/internal/event"
 	"reasonix/internal/evidence"
+	"reasonix/internal/provider"
 )
 
 type capabilitySink struct {
@@ -111,6 +112,23 @@ func TestRecorderAppendsOrderedTimestampedRecords(t *testing.T) {
 	}
 	if len(inner.events) != 3 {
 		t.Errorf("inner sink saw %d events, want 3", len(inner.events))
+	}
+}
+
+func TestRecorderModelTimingStaysLocal(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "timing.trajectory.jsonl")
+	inner := &capabilitySink{}
+	r, err := New(inner, path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.RecordModelTiming(provider.ModelTiming{Stage: "first_output", Request: 7, HTTPAttempt: 2, ElapsedUS: 2100, OutputKind: "reasoning"})
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rows := readRecords(t, path)
+	if len(rows) != 1 || rows[0].Event != nil || rows[0].ModelTiming == nil || rows[0].ModelTiming.ElapsedUS != 2100 || len(inner.events) != 0 {
+		t.Fatalf("model timing was lost or forwarded: records=%+v events=%+v", rows, inner.events)
 	}
 }
 

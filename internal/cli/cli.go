@@ -761,6 +761,9 @@ func runAgent(args []string, version string) int {
 	}
 	reclaimCLIRecoveryBranches(ctrl.SessionDir())
 
+	if chain.trajectory != nil {
+		ctx = provider.WithModelTimingObserver(ctx, chain.trajectory.RecordModelTiming)
+	}
 	runErr := ctrl.Run(ctx, prompt)
 	reporter.RecordRecovery(ctrl.DrainRecoveryMetrics())
 	completion := classifyRunCompletion(runErr)

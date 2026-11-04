@@ -487,7 +487,8 @@ func (c *client) Stream(ctx context.Context, req provider.Request) (<-chan provi
 	if err := c.reasoning.Validate(c.model, req.EffortOverride); err != nil {
 		return nil, err
 	}
-	stream, err := c.openStream(ctx, c.chatURL, c.buildRequest(req), req.Tools)
+	wireCtx := provider.WithWireModelTiming(ctx, "openai")
+	stream, err := c.openStream(wireCtx, c.chatURL, c.buildRequest(req), req.Tools)
 	if err != nil {
 		return nil, err
 	}
@@ -506,6 +507,7 @@ func (c *client) openStream(ctx context.Context, targetURL string, wireReq chatR
 	buf.Reset()
 	if err := json.NewEncoder(buf).Encode(wireReq); err != nil {
 		bufPool.Put(buf)
+		provider.RecordWirePreparationFailure(ctx, err)
 		return nil, fmt.Errorf("%s: marshal request: %w", c.name, err)
 	}
 	body := make([]byte, buf.Len())
@@ -605,8 +607,9 @@ func (c *client) streamWithPrefixContinuation(ctx context.Context, req provider.
 			return
 		}
 
+		wireCtx := provider.WithWireModelTiming(ctx, "openai")
 		prefixReq := c.buildPrefixRequest(req, fullText.String(), fullReasoning.String())
-		next, err := c.openStream(ctx, c.prefixChatURL, prefixReq, req.Tools)
+		next, err := c.openStream(wireCtx, c.prefixChatURL, prefixReq, req.Tools)
 		if err != nil {
 			emitUsageAndDone(ctx, out, totalUsage)
 			return
@@ -821,8 +824,23 @@ func (c *client) buildPrefixRequest(req provider.Request, content, reasoning str
 // ChunkToolCallStart fires the moment a call's name is known. It returns whether
 // any model output was forwarded (so the caller can decide a replay is safe) and
 // the first fatal error — a nil error means the stream reached [DONE].
-func (c *client) readStream(ctx context.Context, resp *http.Response, out chan<- provider.Chunk) (emitted bool, _ error) {
+func (c *client) readStream(ctx context.Context, resp *http.Response, out chan<- provider.Chunk) (emitted bool, streamErr error) {
 	defer resp.Body.Close()
+	observe, finishTiming := provider.WireModelOutput(ctx)
+	if finishTiming != nil {
+		defer func() {
+			if streamErr != nil {
+				observe(provider.Chunk{Type: provider.ChunkError, Err: streamErr})
+			}
+			finishTiming()
+		}()
+	}
+	send := func(chunk provider.Chunk) bool {
+		if observe != nil {
+			observe(chunk)
+		}
+		return sendChunk(ctx, out, chunk)
+	}
 
 	// Close the response body when the context is canceled (user interrupt) or the
 	// stream stalls past c.idleTimeout, so scanner.Scan() unblocks instead of
@@ -907,7 +925,7 @@ func (c *client) readStream(ctx context.Context, resp *http.Response, out chan<-
 			u.FinishReason = lastFinishReason
 			provider.ApplyRequestAttemptCount(ctx, u)
 			emitted = true
-			if !sendChunk(ctx, out, provider.Chunk{Type: provider.ChunkUsage, Usage: u}) {
+			if !send(provider.Chunk{Type: provider.ChunkUsage, Usage: u}) {
 				return emitted, ctx.Err()
 			}
 		}
@@ -916,7 +934,7 @@ func (c *client) readStream(ctx context.Context, resp *http.Response, out chan<-
 		}
 
 		delta := sr.Choices[0].Delta
-		if sent, err := emitChatReasoning(ctx, out, delta.ReasoningContent, delta.Reasoning); err != nil {
+		if sent, err := emitChatReasoning(ctx, send, delta.ReasoningContent, delta.Reasoning); err != nil {
 			return emitted, err
 		} else {
 			emitted = emitted || sent
@@ -926,13 +944,13 @@ func (c *client) readStream(ctx context.Context, resp *http.Response, out chan<-
 			r, txt := think.push(delta.Content)
 			if r != "" {
 				emitted = true
-				if !sendChunk(ctx, out, provider.Chunk{Type: provider.ChunkReasoning, Text: r}) {
+				if !send(provider.Chunk{Type: provider.ChunkReasoning, Text: r}) {
 					return emitted, ctx.Err()
 				}
 			}
 			if txt != "" {
 				emitted = true
-				if !sendChunk(ctx, out, provider.Chunk{Type: provider.ChunkText, Text: txt}) {
+				if !send(provider.Chunk{Type: provider.ChunkText, Text: txt}) {
 					return emitted, ctx.Err()
 				}
 			}
@@ -970,7 +988,7 @@ func (c *client) readStream(ctx context.Context, resp *http.Response, out chan<-
 			if !started[tc.Index] && cur.Name != "" {
 				started[tc.Index] = true
 				emitted = true
-				if !sendChunk(ctx, out, provider.Chunk{Type: provider.ChunkToolCallStart, ToolCall: &provider.ToolCall{ID: cur.ID, Name: cur.Name}}) {
+				if !send(provider.Chunk{Type: provider.ChunkToolCallStart, ToolCall: &provider.ToolCall{ID: cur.ID, Name: cur.Name}}) {
 					return emitted, ctx.Err()
 				}
 			}
@@ -981,7 +999,7 @@ func (c *client) readStream(ctx context.Context, resp *http.Response, out chan<-
 				if bucket := len(cur.Arguments) / 2048; bucket > argBucket[tc.Index] {
 					argBucket[tc.Index] = bucket
 					emitted = true
-					if !sendChunk(ctx, out, provider.Chunk{Type: provider.ChunkToolCallArgsDelta, ToolCall: &provider.ToolCall{ID: cur.ID, Name: cur.Name}, ArgChars: len(cur.Arguments)}) {
+					if !send(provider.Chunk{Type: provider.ChunkToolCallArgsDelta, ToolCall: &provider.ToolCall{ID: cur.ID, Name: cur.Name}, ArgChars: len(cur.Arguments)}) {
 						return emitted, ctx.Err()
 					}
 				}
@@ -1010,12 +1028,12 @@ func (c *client) readStream(ctx context.Context, resp *http.Response, out chan<-
 
 	if r, txt := think.flush(); r != "" || txt != "" {
 		if r != "" {
-			if !sendChunk(ctx, out, provider.Chunk{Type: provider.ChunkReasoning, Text: r}) {
+			if !send(provider.Chunk{Type: provider.ChunkReasoning, Text: r}) {
 				return emitted, ctx.Err()
 			}
 		}
 		if txt != "" {
-			if !sendChunk(ctx, out, provider.Chunk{Type: provider.ChunkText, Text: txt}) {
+			if !send(provider.Chunk{Type: provider.ChunkText, Text: txt}) {
 				return emitted, ctx.Err()
 			}
 		}
@@ -1030,11 +1048,11 @@ func (c *client) readStream(ctx context.Context, resp *http.Response, out chan<-
 			// an empty tool_call_id collapses multi-tool turns downstream.
 			tc.ID = fmt.Sprintf("call_%d", idx)
 		}
-		if !sendChunk(ctx, out, provider.Chunk{Type: provider.ChunkToolCall, ToolCall: tc}) {
+		if !send(provider.Chunk{Type: provider.ChunkToolCall, ToolCall: tc}) {
 			return emitted, ctx.Err()
 		}
 	}
-	if !sendChunk(ctx, out, provider.Chunk{Type: provider.ChunkDone}) {
+	if !send(provider.Chunk{Type: provider.ChunkDone}) {
 		return emitted, ctx.Err()
 	}
 	return emitted, nil

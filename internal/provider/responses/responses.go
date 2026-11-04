@@ -252,27 +252,30 @@ func (c *client) Stream(ctx context.Context, req provider.Request) (<-chan provi
 		return nil, err
 	}
 	requestCtx := provider.WithRequestAttemptCounter(ctx)
+	wireCtx := provider.WithWireModelTiming(requestCtx, "responses")
 	body, usedPrevious, wireMessages := c.buildRequestBody(req)
-	resp, err := c.send(requestCtx, body)
+	resp, err := c.send(wireCtx, body)
 	if err != nil && usedPrevious && isStalePreviousResponseError(err) {
 		// A stateful response ID may expire server-side. Retrying once with full
 		// history is safe because no response body has started streaming.
 		c.ResetContext()
+		wireCtx = provider.WithWireModelTiming(requestCtx, "responses")
 		body, _, wireMessages = c.buildRequestBody(req)
-		resp, err = c.send(requestCtx, body)
+		resp, err = c.send(wireCtx, body)
 	}
 	if err != nil {
 		return nil, err
 	}
 	c.authed.Store(true)
 	out := make(chan provider.Chunk, 64)
-	go c.readStream(requestCtx, resp, out, wireMessages)
+	go c.readStream(wireCtx, resp, out, wireMessages)
 	return out, nil
 }
 
 func (c *client) send(ctx context.Context, body map[string]any) (*http.Response, error) {
 	payload, err := json.Marshal(body)
 	if err != nil {
+		provider.RecordWirePreparationFailure(ctx, err)
 		return nil, fmt.Errorf("responses: marshal request: %w", err)
 	}
 	newRequest := func(ctx context.Context) (*http.Request, error) {
@@ -422,6 +425,16 @@ type streamedCall struct {
 func (c *client) readStream(ctx context.Context, resp *http.Response, out chan<- provider.Chunk, requestMessages []provider.Message) {
 	defer resp.Body.Close()
 	defer close(out)
+	observe, finishTiming := provider.WireModelOutput(ctx)
+	if finishTiming != nil {
+		defer finishTiming()
+	}
+	send := func(chunk provider.Chunk) bool {
+		if observe != nil {
+			observe(chunk)
+		}
+		return sendChunk(ctx, out, chunk)
+	}
 
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
@@ -517,26 +530,26 @@ func (c *client) readStream(ctx context.Context, resp *http.Response, out chan<-
 		case "response.output_text.delta":
 			textDeltas[key] = true
 			text.WriteString(event.Delta)
-			if !sendChunk(ctx, out, provider.Chunk{Type: provider.ChunkText, Text: event.Delta}) {
+			if !send(provider.Chunk{Type: provider.ChunkText, Text: event.Delta}) {
 				return
 			}
 		case "response.output_text.done":
 			if event.Text != "" && !textDeltas[key] {
 				text.WriteString(event.Text)
-				if !sendChunk(ctx, out, provider.Chunk{Type: provider.ChunkText, Text: event.Text}) {
+				if !send(provider.Chunk{Type: provider.ChunkText, Text: event.Text}) {
 					return
 				}
 			}
 		case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
 			reasoningDeltas[key] = true
 			reasoning.WriteString(event.Delta)
-			if !sendChunk(ctx, out, provider.Chunk{Type: provider.ChunkReasoning, Text: event.Delta}) {
+			if !send(provider.Chunk{Type: provider.ChunkReasoning, Text: event.Delta}) {
 				return
 			}
 		case "response.reasoning_text.done", "response.reasoning_summary_text.done":
 			if event.Text != "" && !reasoningDeltas[key] {
 				reasoning.WriteString(event.Text)
-				if !sendChunk(ctx, out, provider.Chunk{Type: provider.ChunkReasoning, Text: event.Text}) {
+				if !send(provider.Chunk{Type: provider.ChunkReasoning, Text: event.Text}) {
 					return
 				}
 			}
@@ -550,7 +563,7 @@ func (c *client) readStream(ctx context.Context, resp *http.Response, out chan<-
 						return
 					}
 					call.announced = true
-					if !sendChunk(ctx, out, provider.Chunk{Type: provider.ChunkToolCallStart, ToolCall: &provider.ToolCall{ID: call.id, Name: call.name}}) {
+					if !send(provider.Chunk{Type: provider.ChunkToolCallStart, ToolCall: &provider.ToolCall{ID: call.id, Name: call.name}}) {
 						return
 					}
 				case "reasoning":
@@ -572,7 +585,7 @@ func (c *client) readStream(ctx context.Context, resp *http.Response, out chan<-
 			}
 			call.arguments += event.Delta
 			call.argChars += len(event.Delta)
-			if !sendChunk(ctx, out, provider.Chunk{Type: provider.ChunkToolCallArgsDelta, ToolCall: &provider.ToolCall{ID: call.id, Name: call.name}, ArgChars: call.argChars}) {
+			if !send(provider.Chunk{Type: provider.ChunkToolCallArgsDelta, ToolCall: &provider.ToolCall{ID: call.id, Name: call.name}, ArgChars: call.argChars}) {
 				return
 			}
 		case "response.function_call_arguments.done":
@@ -624,6 +637,9 @@ func (c *client) readStream(ctx context.Context, resp *http.Response, out chan<-
 			completedResponseID = terminalResponseID(event)
 			var ok bool
 			failed, ok = c.finishResponse(ctx, out, event, calls, callForItem)
+			if observe != nil && failed {
+				observe(provider.Chunk{Type: provider.ChunkError})
+			}
 			if !ok {
 				return
 			}
@@ -644,14 +660,14 @@ func (c *client) readStream(ctx context.Context, resp *http.Response, out chan<-
 		} else {
 			reason = provider.ClassifyStreamInterrupt(err)
 		}
-		_ = sendChunk(ctx, out, provider.Chunk{Type: provider.ChunkError, Err: provider.StreamInterrupt(err, reason)})
+		_ = send(provider.Chunk{Type: provider.ChunkError, Err: provider.StreamInterrupt(err, reason)})
 		return
 	}
 	// Protocol-defined terminal response events are required. Connection close
 	// before a terminal event leaves the attempt uncommitted — including any
 	// complete tool calls already forwarded as speculative output.
 	if !terminal {
-		_ = sendChunk(ctx, out, provider.Chunk{Type: provider.ChunkError, Err: provider.StreamInterrupt(io.ErrUnexpectedEOF, provider.StreamInterruptPrematureEOF)})
+		_ = send(provider.Chunk{Type: provider.ChunkError, Err: provider.StreamInterrupt(io.ErrUnexpectedEOF, provider.StreamInterruptPrematureEOF)})
 		return
 	}
 	if !reasoningSnapshots.emit(ctx, out) {
@@ -677,11 +693,11 @@ func (c *client) readStream(ctx context.Context, resp *http.Response, out chan<-
 		// （空 Text，随 ChunkReasoning 语义）——Agent 持久化进 session，
 		// 下一轮 input reasoning item 回传 id/status（评审 #7234 第 1 点）。
 		if reasoningID != "" || reasoningStatus != "" {
-			if !sendChunk(ctx, out, provider.Chunk{Type: provider.ChunkReasoning, ReasoningID: reasoningID, ReasoningStatus: reasoningStatus}) {
+			if !send(provider.Chunk{Type: provider.ChunkReasoning, ReasoningID: reasoningID, ReasoningStatus: reasoningStatus}) {
 				return
 			}
 		}
-		_ = sendChunk(ctx, out, provider.Chunk{Type: provider.ChunkDone})
+		_ = send(provider.Chunk{Type: provider.ChunkDone})
 	}
 }
 

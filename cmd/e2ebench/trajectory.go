@@ -284,6 +284,11 @@ func scanTrajectoryFile(path string) (*trajScan, error) {
 }
 
 func (t *trajScan) record(rec trajectoryRecord) {
+	// Timing rows are opt-in diagnostics, not part of the event clock.
+	// An auxiliary request can finish after the last user-visible event.
+	if rec.ModelTiming != nil {
+		return
+	}
 	t.s.Records++
 	if t.firstTS == 0 {
 		t.firstTS = rec.TS

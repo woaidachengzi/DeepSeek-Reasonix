@@ -2,8 +2,9 @@ package main
 
 // trajectoryRecord is the subset of trajectory.Record the summary needs.
 type trajectoryRecord struct {
-	TS               int64  `json:"ts"`
-	ProtocolRecovery string `json:"protocol_recovery"`
+	ModelTiming      *struct{} `json:"model_timing"`
+	TS               int64     `json:"ts"`
+	ProtocolRecovery string    `json:"protocol_recovery"`
 	ContractShadow   *struct {
 		Intent   string `json:"intent"`
 		Verdict  string `json:"verdict"`

@@ -22,7 +22,9 @@ var (
 // transport interruptions: retrying a malformed completion hides the failure.
 func (c *client) rejectTerminalCalls(ctx context.Context, out chan<- provider.Chunk, err error) bool {
 	c.ResetContext()
-	_ = sendChunk(ctx, out, provider.Chunk{Type: provider.ChunkError, Err: err})
+	chunk := provider.Chunk{Type: provider.ChunkError, Err: err}
+	provider.ObserveWireModelChunk(ctx, chunk)
+	_ = sendChunk(ctx, out, chunk)
 	return false
 }
 

@@ -14,6 +14,7 @@ import (
 	"reasonix/internal/event"
 	"reasonix/internal/eventwire"
 	"reasonix/internal/evidence"
+	"reasonix/internal/provider"
 )
 
 // SchemaVersion identifies the record layout; bump on breaking changes.
@@ -22,20 +23,21 @@ const SchemaVersion = 1
 // Record is one observed occurrence. Exactly one payload field is set; Seq
 // orders them and TS is the unix-millisecond observation time at the recorder.
 type Record struct {
-	SchemaVersion       int                  `json:"schema_version"`
-	Seq                 uint64               `json:"seq"`
-	TS                  int64                `json:"ts"`
-	Event               *eventwire.Event     `json:"event,omitempty"`
-	ReadinessAudit      *ReadinessAudit      `json:"readiness_audit,omitempty"`
-	AnchorSafetyAudit   *AnchorSafetyAudit   `json:"anchor_safety_audit,omitempty"`
-	ProtocolRecovery    string               `json:"protocol_recovery,omitempty"`
-	TurnCompletion      bool                 `json:"turn_completion,omitempty"`
-	ContractShadow      *ContractShadowAudit `json:"contract_shadow,omitempty"`
-	CompletionReport    *CompletionReport    `json:"completion_report,omitempty"`
-	OutcomeProgress     *OutcomeProgress     `json:"outcome_progress,omitempty"`
-	DelegationAdmission *DelegationAdmission `json:"delegation_admission,omitempty"`
-	MemoryRecall        *MemoryRecall        `json:"memory_recall,omitempty"`
-	SubagentLifecycle   *SubagentLifecycle   `json:"subagent_lifecycle,omitempty"`
+	SchemaVersion       int                   `json:"schema_version"`
+	Seq                 uint64                `json:"seq"`
+	TS                  int64                 `json:"ts"`
+	Event               *eventwire.Event      `json:"event,omitempty"`
+	ReadinessAudit      *ReadinessAudit       `json:"readiness_audit,omitempty"`
+	AnchorSafetyAudit   *AnchorSafetyAudit    `json:"anchor_safety_audit,omitempty"`
+	ProtocolRecovery    string                `json:"protocol_recovery,omitempty"`
+	TurnCompletion      bool                  `json:"turn_completion,omitempty"`
+	ContractShadow      *ContractShadowAudit  `json:"contract_shadow,omitempty"`
+	CompletionReport    *CompletionReport     `json:"completion_report,omitempty"`
+	OutcomeProgress     *OutcomeProgress      `json:"outcome_progress,omitempty"`
+	DelegationAdmission *DelegationAdmission  `json:"delegation_admission,omitempty"`
+	MemoryRecall        *MemoryRecall         `json:"memory_recall,omitempty"`
+	SubagentLifecycle   *SubagentLifecycle    `json:"subagent_lifecycle,omitempty"`
+	ModelTiming         *provider.ModelTiming `json:"model_timing,omitempty"`
 }
 
 // SubagentLifecycle mirrors the content-free child lifecycle audit.
@@ -218,6 +220,12 @@ func (r *Recorder) append(rec Record) {
 	if err := r.buf.Flush(); err != nil {
 		r.err = err
 	}
+}
+
+// RecordModelTiming records local timings alongside events without forwarding
+// them to frontends or adding a new event wire kind.
+func (r *Recorder) RecordModelTiming(sample provider.ModelTiming) {
+	r.append(Record{ModelTiming: &sample})
 }
 
 func (r *Recorder) Emit(e event.Event) {

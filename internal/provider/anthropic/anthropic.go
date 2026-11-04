@@ -324,11 +324,12 @@ func (c *client) Stream(ctx context.Context, req provider.Request) (<-chan provi
 	if err := c.reasoning.Validate(c.model, req.EffortOverride); err != nil {
 		return nil, err
 	}
-	requestCtx := provider.WithRequestAttemptCounter(ctx)
+	requestCtx := provider.WithWireModelTiming(provider.WithRequestAttemptCounter(ctx), "anthropic")
 	buf := bufPool.Get().(*bytes.Buffer)
 	buf.Reset()
 	if err := json.NewEncoder(buf).Encode(c.buildRequest(requestCtx, req)); err != nil {
 		bufPool.Put(buf)
+		provider.RecordWirePreparationFailure(requestCtx, err)
 		return nil, fmt.Errorf("%s: marshal request: %w", c.name, err)
 	}
 	body := make([]byte, buf.Len())
@@ -473,7 +474,14 @@ func (c *client) readStream(ctx context.Context, resp *http.Response, out chan<-
 		}
 	}()
 
+	observe, finishTiming := provider.WireModelOutput(ctx)
+	if finishTiming != nil {
+		defer finishTiming()
+	}
 	send := func(chunk provider.Chunk) bool {
+		if observe != nil {
+			observe(chunk)
+		}
 		return sendChunk(ctx, out, chunk)
 	}
 
