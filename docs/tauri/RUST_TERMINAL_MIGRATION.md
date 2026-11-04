@@ -82,12 +82,9 @@ identity and ordering, input backpressure, output byte offsets, the 128 KiB
 snapshot, and process cleanup. An uncertain request closes the private
 manager connection and is never replayed through another backend.
 
-The three backends share the existing desktop command and event contract.
-The new manager sends typed terminal events through a bounded private pipe
-and the Go bridge republishes them on the current SSE stream. Removing that
-forwarding will require a private Rust-to-host event channel and a way for Go
-to revoke session ownership before a stale request can run. The Go default
-remains in place during that work.
+The `rust-manager` backend sends typed terminal events through a bounded
+private pipe and the Go bridge republishes them on the existing SSE stream.
+It remains available alongside the original Go and Rust PTY worker modes.
 
 Run the same host test with `REASONIX_TERMINAL_TEST_BACKEND=rust-manager`
 or the native package smoke with `--backend rust-manager`. The host
@@ -95,3 +92,29 @@ acceptance checks the process chain as well as shell behavior, so it cannot
 pass by silently using the previous PTY backend. The worker suite checks a
 256 KiB raw stream, exact byte offsets and bounded snapshot, and cleanup
 after forcefully terminating the manager process.
+
+## Direct terminal data transport
+
+The macOS pilot accepts `REASONIX_DESKTOP_TERMINAL_BACKEND=rust-direct`.
+Go still admits session access and shell creation, applies the launch policy,
+and owns the manager lifetime. It supplies shell options and issues a
+capability to the native host over the authenticated control API. The
+capability and socket path stay outside WebView responses. The private Unix
+socket carries terminal lists, input, resize, rename, close, output
+snapshots and live output/exit events between Rust processes.
+
+This mode does not register the legacy HTTP data routes or publish terminal
+events to Agent SSE. Go synchronously revokes the capability before controller
+replacement and issues a fresh one only for the admitted owner. A mutation
+already accepted into the old PTY input queue can finish. New requests under
+the revoked capability fail, and the host never automatically resends an
+uncertain input. Reconnecting registers the new subscriber before reading the
+list and recovering output by byte offset. A blocked subscriber is
+disconnected independently of the PTY and of Agent event delivery.
+
+Use `REASONIX_TERMINAL_TEST_BACKEND=rust-direct` with the host integration
+test or `--backend rust-direct` with the native package smoke. The host test
+checks a stale capability after controller replacement, preserved shell PID,
+private event delivery without an Agent sequence, and disabled legacy
+data routes. The Go default remains in place until native platform and
+performance gates have been reviewed.

@@ -46,7 +46,7 @@ def require_saved_geometry(actual, requested):
 
 def smoke(app_path, template_path, profile, allow_primary_display=False, backend="go"):
     app = Path(app_path).resolve()
-    if backend not in ("go", "rust", "rust-manager"):
+    if backend not in ("go", "rust", "rust-manager", "rust-direct"):
         raise ValueError("unknown terminal backend")
     if backend != "go" and not (app / "Contents/MacOS/reasonix-terminal-runtime").is_file():
         raise ValueError("Rust terminal smoke requires the packaged PTY worker")
@@ -103,7 +103,7 @@ if __name__ == "__main__":
     parser.add_argument("app")
     parser.add_argument("--window-state-template", required=True)
     parser.add_argument("--profile", choices=("managed", "explicit", "both"), default="both")
-    parser.add_argument("--backend", choices=("go", "rust", "rust-manager"), default="go")
+    parser.add_argument("--backend", choices=("go", "rust", "rust-manager", "rust-direct"), default="go")
     parser.add_argument("--allow-primary-display", action="store_true", help="explicitly allow the fresh owned test window on the primary display; exact geometry checks remain required")
     args = parser.parse_args()
     if sys.platform != "darwin":

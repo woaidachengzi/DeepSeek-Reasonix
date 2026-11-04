@@ -1727,6 +1727,8 @@ pub struct BridgeSupervisor {
     process: Mutex<Option<BridgeProcess>>,
     events: Mutex<Option<EventForwarder>>,
     remote_subscriptions: crate::remote_controller::RemoteSubscriptions,
+    #[cfg(unix)]
+    terminal_events: Option<tauri::AppHandle>,
 }
 
 #[derive(Clone)]
@@ -1842,6 +1844,17 @@ struct BridgeProcess {
     address: SocketAddr,
     token: String,
     sidecar_instance_id: String,
+    #[cfg(unix)]
+    direct_terminals: Option<Arc<crate::terminal::direct::Registry>>,
+}
+
+#[cfg(unix)]
+impl Drop for BridgeProcess {
+    fn drop(&mut self) {
+        if let Some(registry) = &self.direct_terminals {
+            registry.close();
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2092,11 +2105,23 @@ impl BridgeSupervisor {
     pub fn from_environment(app: tauri::AppHandle) -> Self {
         #[cfg(debug_assertions)]
         if let Some(binary) = env::var_os(BRIDGE_BINARY_ENV) {
-            return Self::with_binary(PathBuf::from(binary));
+            return Self::with_app(BridgeLauncher::Explicit(PathBuf::from(binary)), app);
         }
         // Release packages must use their signed, embedded sidecar even if a
         // developer override remains in the launching shell's environment.
-        Self::with_launcher(BridgeLauncher::Bundled(app))
+        Self::with_app(BridgeLauncher::Bundled(app.clone()), app)
+    }
+
+    fn with_app(launcher: BridgeLauncher, app: tauri::AppHandle) -> Self {
+        let supervisor = Self::with_launcher(launcher);
+        #[cfg(unix)]
+        let supervisor = Self {
+            terminal_events: Some(app),
+            ..supervisor
+        };
+        #[cfg(not(unix))]
+        let _ = app;
+        supervisor
     }
 
     #[cfg(any(debug_assertions, test))]
@@ -2110,6 +2135,8 @@ impl BridgeSupervisor {
             process: Mutex::new(None),
             events: Mutex::new(None),
             remote_subscriptions: crate::remote_controller::RemoteSubscriptions::default(),
+            #[cfg(unix)]
+            terminal_events: None,
         }
     }
 
@@ -4838,6 +4865,11 @@ impl BridgeSupervisor {
             address: ready.address,
             token,
             sidecar_instance_id: ready.sidecar_instance_id,
+            #[cfg(unix)]
+            direct_terminals: (cfg!(target_os = "macos")
+                && std::env::var_os("REASONIX_DESKTOP_TERMINAL_BACKEND")
+                    .is_some_and(|value| value == "rust-direct"))
+            .then(|| Arc::new(crate::terminal::direct::Registry::default())),
         })
     }
 
@@ -4930,6 +4962,13 @@ impl BridgeSupervisor {
     }
 
     pub(crate) fn event_connection(&self) -> Result<(SocketAddr, String), String> {
+        self.with_running_process(|running| (running.address, running.token.clone()))
+    }
+
+    fn with_running_process<T>(
+        &self,
+        snapshot: impl FnOnce(&BridgeProcess) -> T,
+    ) -> Result<T, String> {
         let mut process = self
             .process
             .lock()
@@ -4941,12 +4980,27 @@ impl BridgeSupervisor {
             *process = None;
             return Err("desktop bridge is not running".to_string());
         }
-        Ok((running.address, running.token.clone()))
+        Ok(snapshot(running))
     }
 
     pub fn terminal_client(&self) -> Result<crate::terminal::TerminalClient, String> {
-        let (address, token) = self.event_connection()?;
-        Ok(crate::terminal::TerminalClient::new(address, token))
+        self.with_running_process(|running| {
+            let client =
+                crate::terminal::TerminalClient::new(running.address, running.token.clone());
+            #[cfg(unix)]
+            if let Some(registry) = &running.direct_terminals {
+                let app = self.terminal_events.clone();
+                return client.with_direct(
+                    Arc::clone(registry),
+                    Arc::new(move |name, payload| {
+                        if let Some(app) = &app {
+                            let _ = app.emit_to("main", name, payload);
+                        }
+                    }),
+                );
+            }
+            client
+        })
     }
 
     pub fn remote_controller_client(

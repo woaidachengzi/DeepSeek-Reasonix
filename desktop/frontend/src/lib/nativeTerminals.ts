@@ -5,13 +5,16 @@ import { TerminalTransport } from "./terminalTransport";
 
 export const nativeTerminals = new TerminalTransport(
   (command, request) => invoke(command, { request }),
-  async (frame, reconnect) => {
+  async (frame, reconnect, terminalConnection) => {
     const offs: (() => void)[] = [];
     try {
       offs.push(await listen<Parameters<typeof frame>[0]>("bridge:terminal-event", event => frame(event.payload)));
       offs.push(await listen("bridge:connection-restored", () => reconnect(true)));
       offs.push(await listen("bridge:resync-required", () => reconnect(true)));
       offs.push(await listen("bridge:connection-error", () => reconnect(false)));
+      offs.push(await listen<{ sessionId: string; connected: boolean }>("bridge:terminal-connection", ({ payload }) => {
+        if (typeof payload?.sessionId === "string" && typeof payload.connected === "boolean") terminalConnection(payload.sessionId, payload.connected);
+      }));
       return () => offs.forEach(off => off());
     } catch (error) { offs.forEach(off => off()); throw error; }
   },

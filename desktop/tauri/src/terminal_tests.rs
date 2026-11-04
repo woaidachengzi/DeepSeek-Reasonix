@@ -389,7 +389,10 @@ fn actual_bridge_pty_end_to_end() {
     let binary = std::env::var_os("REASONIX_TERMINAL_BRIDGE_TEST_BIN")
         .expect("explicit test sidecar required");
     let backend = std::env::var("REASONIX_TERMINAL_TEST_BACKEND").unwrap_or_else(|_| "go".into());
-    assert!(matches!(backend.as_str(), "go" | "rust" | "rust-manager"));
+    assert!(matches!(
+        backend.as_str(),
+        "go" | "rust" | "rust-manager" | "rust-direct"
+    ));
     let profile = tempfile::tempdir().unwrap();
     let home = profile.path().join("home");
     let project = profile.path().join("project");
@@ -442,6 +445,18 @@ fn actual_bridge_pty_end_to_end() {
         thread::sleep(Duration::from_millis(10));
     };
     let client = TerminalClient::new(address, token.into());
+    let direct_registry = std::sync::Arc::new(direct::Registry::default());
+    let (direct_tx, direct_rx) = mpsc::channel();
+    let client = if backend == "rust-direct" {
+        client.with_direct(
+            std::sync::Arc::clone(&direct_registry),
+            std::sync::Arc::new(move |name, value| {
+                let _ = direct_tx.send((name, value));
+            }),
+        )
+    } else {
+        client
+    };
     bridge.client = Some(client.clone());
     client
         .request::<Value>(
@@ -523,7 +538,7 @@ fn actual_bridge_pty_end_to_end() {
     let bridge_pid = bridge.child.id().to_string();
     let shell_parent = parent_of(&pid);
     match backend.as_str() {
-        "rust-manager" => {
+        "rust-manager" | "rust-direct" => {
             let manager_pid = parent_of(&shell_parent);
             assert_ne!(shell_parent, bridge_pid);
             assert_ne!(manager_pid, bridge_pid);
@@ -577,6 +592,8 @@ fn actual_bridge_pty_end_to_end() {
             title: "保留终端".into(),
         })
         .unwrap();
+    let old_direct_endpoint = (backend == "rust-direct")
+        .then(|| direct_registry.endpoint("rust-terminal-owned").unwrap());
     client
         .request::<Value>(
             "POST",
@@ -585,6 +602,30 @@ fn actual_bridge_pty_end_to_end() {
             Some("model-owned"),
         )
         .unwrap();
+    if let Some(old) = old_direct_endpoint {
+        assert_eq!(
+            old.request::<Value>(json!({"op":"list"})).unwrap_err(),
+            "terminal_unavailable"
+        );
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut disconnected = false;
+        loop {
+            let (kind, frame) = direct_rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            if kind == "bridge:terminal-connection" && frame["sessionId"] == "rust-terminal-owned" {
+                if frame["connected"] == false {
+                    disconnected = true;
+                } else {
+                    assert!(
+                        disconnected,
+                        "new data subscription appeared before old lease ended"
+                    );
+                    break;
+                }
+            }
+        }
+    }
     client
         .input(InputRequest {
             session_id: "rust-terminal-owned".into(),
@@ -632,6 +673,40 @@ fn actual_bridge_pty_end_to_end() {
             request_id: "close-owned".into(),
         })
         .unwrap();
+    if backend == "rust-direct" {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let (kind, frame) = direct_rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            if kind == "bridge:terminal-event"
+                && frame["eventKind"] == "terminal_exit"
+                && frame["payload"]["id"] == id
+            {
+                assert!(
+                    frame.get("sequence").is_none(),
+                    "direct terminal event used the Agent sequence"
+                );
+                break;
+            }
+        }
+        let output_route = format!("/v1/sessions/rust-terminal-owned/terminal/{id}/output");
+        assert!(
+            client
+                .request::<Value>("GET", &output_route, None, None)
+                .is_err(),
+            "old HTTP output route stayed enabled"
+        );
+        let mut agent_events = TcpStream::connect(address).unwrap();
+        agent_events
+            .set_read_timeout(Some(Duration::from_millis(250)))
+            .unwrap();
+        write!(agent_events, "GET /v1/events?afterSequence=0 HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\n\r\n").unwrap();
+        let mut capture = String::new();
+        let _ = agent_events.read_to_string(&mut capture);
+        assert!(capture.starts_with("HTTP/1.1 200"), "{capture}");
+        assert!(!capture.contains("terminal_output") && !capture.contains("terminal_exit"));
+    }
     assert!(client
         .output(TargetRequest {
             session_id: "rust-terminal-owned".into(),

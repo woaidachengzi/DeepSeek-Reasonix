@@ -7,6 +7,9 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use std::{collections::HashSet, net::SocketAddr, time::Duration};
+#[cfg(unix)]
+#[path = "terminal_direct.rs"]
+pub(crate) mod direct;
 
 const VERSION: u64 = 1;
 const MAX_INPUT: usize = 64 << 10;
@@ -215,10 +218,62 @@ pub fn terminal_event(event: &BridgeEvent) -> Option<Result<BridgeEvent, String>
 pub struct TerminalClient {
     address: SocketAddr,
     token: String,
+    #[cfg(unix)]
+    direct: Option<(std::sync::Arc<direct::Registry>, direct::Sink)>,
 }
 impl TerminalClient {
     pub(crate) fn new(address: SocketAddr, token: String) -> Self {
-        Self { address, token }
+        Self {
+            address,
+            token,
+            #[cfg(unix)]
+            direct: None,
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn with_direct(
+        mut self,
+        registry: std::sync::Arc<direct::Registry>,
+        sink: direct::Sink,
+    ) -> Self {
+        self.direct = Some((registry, sink));
+        self
+    }
+
+    #[cfg(unix)]
+    fn connect_direct(&self, session: &str) -> Result<Option<direct::Endpoint>, String> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Binding {
+            protocol_version: u64,
+            endpoint: direct::Endpoint,
+        }
+        let Some((registry, sink)) = &self.direct else {
+            return Ok(None);
+        };
+        let route = format!("{}:bind", workspace_path(session)?);
+        let address = self.address;
+        let token = self.token.clone();
+        let bind = std::sync::Arc::new(move || {
+            let response: Binding = serde_json::from_value(request_json_with_timeout(
+                address,
+                &token,
+                "POST",
+                &route,
+                Some(json!({})),
+                None,
+                Duration::from_secs(7),
+            )?)
+            .map_err(|_| BAD_RESPONSE.to_string())?;
+            if response.protocol_version != VERSION {
+                return Err(BAD_RESPONSE.into());
+            }
+            response.endpoint.validate()
+        });
+        registry
+            .ensure(session, bind, std::sync::Arc::clone(sink))
+            .map(Some)
     }
 
     fn request<T: DeserializeOwned>(
@@ -262,6 +317,18 @@ impl TerminalClient {
     ) -> Result<BridgeTerminalWorkspaceResponse, String> {
         let envelope: BridgeTerminalWorkspaceResponse =
             self.request("GET", &workspace_path(&request.session_id)?, None, None)?;
+        #[cfg(unix)]
+        let envelope = if envelope.workspace.available && !envelope.workspace.read_only {
+            let mut envelope = envelope;
+            if let Some(endpoint) = self.connect_direct(&request.session_id)? {
+                // The subscription is acknowledged before the list/snapshot
+                // so recovery cannot skip output written across this boundary.
+                envelope.workspace.sessions = endpoint.request(json!({"op":"list"}))?;
+            }
+            envelope
+        } else {
+            envelope
+        };
         let ws = &envelope.workspace;
         let mut ids = HashSet::new();
         if ws.sessions.len() > 10
@@ -294,6 +361,9 @@ impl TerminalClient {
         {
             return Err(INVALID.into());
         }
+        request_id(&request.request_id)?;
+        #[cfg(unix)]
+        self.connect_direct(&request.session_id)?;
         let envelope: BridgeTerminalSessionResponse = self.request(
             "POST",
             &workspace_path(&request.session_id)?,
@@ -307,20 +377,26 @@ impl TerminalClient {
         Ok(envelope)
     }
     pub fn output(&self, request: TargetRequest) -> Result<BridgeTerminalOutputResponse, String> {
-        let envelope: BridgeTerminalOutputResponse = self.request(
-            "GET",
-            &format!(
-                "{}/output",
-                target_path(&request.session_id, &request.terminal_id)?
-            ),
-            None,
-            None,
-        )?;
+        let envelope = self.read_output(&request)?;
         validate_output(&envelope.output, MAX_OUTPUT)?;
         if envelope.output.id != request.terminal_id {
             return Err(BAD_RESPONSE.into());
         }
         Ok(envelope)
+    }
+    fn read_output(&self, request: &TargetRequest) -> Result<BridgeTerminalOutputResponse, String> {
+        let target = target_path(&request.session_id, &request.terminal_id)?;
+        #[cfg(unix)]
+        if let Some((registry, _)) = &self.direct {
+            let output = registry.endpoint(&request.session_id)?.request(json!({
+                "op":"output", "terminalId":request.terminal_id,
+            }))?;
+            return Ok(BridgeTerminalOutputResponse {
+                protocol_version: VERSION,
+                output,
+            });
+        }
+        self.request("GET", &format!("{target}/output"), None, None)
     }
     fn action(
         &self,
@@ -331,12 +407,40 @@ impl TerminalClient {
         body: Option<Value>,
         id: &str,
     ) -> Result<BridgeTerminalActionResponse, String> {
-        let envelope: BridgeTerminalActionResponse = self.request(
-            method,
-            &format!("{}{}", target_path(session, terminal)?, suffix),
-            body,
-            Some(id),
-        )?;
+        let target = target_path(session, terminal)?;
+        request_id(id)?;
+        #[cfg(unix)]
+        if let Some((registry, _)) = &self.direct {
+            let mut fields = match body {
+                Some(Value::Object(fields)) => fields,
+                None => serde_json::Map::new(),
+                _ => return Err(INVALID.into()),
+            };
+            let op = match suffix {
+                "/input" => "input",
+                "/resize" => {
+                    let columns = fields.remove("cols").ok_or(INVALID)?;
+                    fields.insert("columns".into(), columns);
+                    "resize"
+                }
+                "/title" => "rename",
+                "" => "close",
+                _ => return Err(INVALID.into()),
+            };
+            fields.insert("op".into(), json!(op));
+            fields.insert("terminalId".into(), json!(terminal));
+            fields.insert("requestId".into(), json!(id));
+            registry
+                .endpoint(session)?
+                .request::<()>(Value::Object(fields))?;
+            return Ok(BridgeTerminalActionResponse {
+                accepted: true,
+                protocol_version: VERSION,
+                terminal_id: terminal.into(),
+            });
+        }
+        let envelope: BridgeTerminalActionResponse =
+            self.request(method, &format!("{target}{suffix}"), body, Some(id))?;
         if !envelope.accepted || envelope.terminal_id != terminal {
             return Err(BAD_RESPONSE.into());
         }

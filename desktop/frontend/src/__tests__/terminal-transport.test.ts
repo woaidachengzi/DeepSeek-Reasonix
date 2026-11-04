@@ -14,11 +14,12 @@ function fixture() {
   let handler: (command: string, request: Record<string, unknown>) => Promise<unknown> = async command => command === "bridge_terminal_workspace" ? workspace() : snapshot();
   let frame!: Parameters<ConstructorParameters<typeof TerminalTransport>[1]>[0];
   let connection!: Parameters<ConstructorParameters<typeof TerminalTransport>[1]>[1];
+  let terminalConnection!: Parameters<ConstructorParameters<typeof TerminalTransport>[1]>[2];
   let disposed = 0;
   let counter = 0;
   const transport = new TerminalTransport(async <T>(command: string, request: Record<string, unknown>) => {
     calls.push({ command, request }); return await handler(command, request) as T;
-  }, async (cb, restore) => { frame = cb; connection = restore; return () => { disposed++; }; }, () => `owned-${++counter}`);
+  }, async (cb, restore, direct) => { frame = cb; connection = restore; terminalConnection = direct; return () => { disposed++; }; }, () => `owned-${++counter}`);
   const received: { id: string; bytes: number[]; reset?: boolean }[] = [];
   const errors: Error[] = [];
   transport.onOutput(value => received.push({ id: value.id, bytes: [...terminalBytes(value.data)], reset: value.reset }));
@@ -26,7 +27,8 @@ function fixture() {
   const release = transport.retain("first");
   return { transport, calls, received, errors, release, setHandler(value: typeof handler) { handler = value; }, send(text: string, start: number, terminal = id, owner = "first") {
     frame({ protocolVersion: 1, sessionId: owner, eventKind: "terminal_output", payload: snapshot(text, start, terminal).output });
-  }, frame: (value: Parameters<typeof frame>[0]) => frame(value), connection: (connected?: boolean) => connection(connected), disposed: () => disposed };
+  }, frame: (value: Parameters<typeof frame>[0]) => frame(value), connection: (connected?: boolean) => connection(connected),
+  terminalConnection: (session: string, connected: boolean) => terminalConnection(session, connected), disposed: () => disposed };
 }
 
 {
@@ -91,6 +93,32 @@ function fixture() {
   assert.throws(() => f.transport.write("first", id, "blocked"), /切换/);
   f.setHandler(async command => command === "bridge_terminal_workspace" ? workspace() : snapshot());
   f.connection(true); await tick(); await f.transport.workspace("first");
+  await f.transport.write("first", id, "new explicit input");
+  f.release();
+}
+{
+  const f = fixture(); await f.transport.workspace("first");
+  const oldSnapshot = deferred<unknown>();
+  const oldInput = deferred<unknown>();
+  f.setHandler(async command => command === "bridge_terminal_output" ? oldSnapshot.promise : oldInput.promise);
+  f.send("gap", 30);
+  const writing = f.transport.write("first", id, "first").then(() => "sent", () => "stale");
+  const queued = f.transport.write("first", id, "queued").then(() => "sent", () => "stale");
+  await tick();
+  f.terminalConnection("foreign", false);
+  assert.equal(f.errors.length, 0, "a foreign terminal connection cannot disconnect the active session");
+  f.terminalConnection("first", false);
+  f.connection(true);
+  assert.throws(() => f.transport.write("first", id, "blocked"), /切换/, "Agent SSE recovery does not reauthorize direct input");
+  f.setHandler(async command => command === "bridge_terminal_workspace" ? workspace() : snapshot("new tail", 100));
+  f.terminalConnection("first", true);
+  await tick();
+  oldSnapshot.resolve(snapshot("old snapshot", 80));
+  oldInput.resolve({});
+  assert.deepEqual(await Promise.all([writing, queued]), ["stale", "stale"]);
+  assert.equal(f.calls.filter(call => call.command === "bridge_terminal_input").length, 1);
+  assert.equal(new TextDecoder().decode(Uint8Array.from(f.received.at(-1)!.bytes)), "new tail", "late old snapshots cannot paint after rebind");
+  await f.transport.workspace("first");
   await f.transport.write("first", id, "new explicit input");
   f.release();
 }

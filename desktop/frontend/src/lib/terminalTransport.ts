@@ -4,7 +4,8 @@ import type { TerminalExitEvent, TerminalOutputEvent } from "./bridge";
 type Invoke = <T>(command: string, request: Record<string, unknown>) => Promise<T>;
 type Frame = { protocolVersion: number; sessionId: string; eventKind: string; payload: unknown };
 type OutputState = { end: number | null; pending: BridgeTerminalOutputView[]; recovering?: Promise<void> };
-type Owner = { id: string; live: boolean; connected: boolean; outputs: Map<string, OutputState>; exits: Map<string, TerminalExitEvent>; queues: Map<string, Queue>; ready: Promise<void>; off?: () => void };
+type Owner = { id: string; live: boolean; bridgeConnected: boolean; terminalConnected: boolean; connectionRevision: number; outputs: Map<string, OutputState>; exits: Map<string, TerminalExitEvent>; queues: Map<string, Queue>; ready: Promise<void>; off?: () => void };
+type Listen = (frame: (value: Frame) => void, reconnect: (connected?: boolean) => void, terminalConnection: (session: string, connected: boolean) => void) => Promise<() => void>;
 type Job = { run: () => Promise<void>; resolve: () => void; reject: (error: unknown) => void; bytes: number };
 type Queue = { jobs: Job[]; bytes: number; running: boolean; closed: boolean };
 const stale = () => new Error("终端所属会话已切换，请在当前会话重新打开终端。");
@@ -34,27 +35,23 @@ export class TerminalTransport {
   private exits = new Set<(event: TerminalExitEvent) => void>();
   private errors = new Set<(error: Error) => void>();
   private refreshes = new Set<() => void>();
-  constructor(private invoke: Invoke, private listen: (frame: (value: Frame) => void, reconnect: (connected?: boolean) => void) => Promise<() => void>, private requestId: () => string = () => crypto.randomUUID()) {}
+  constructor(private invoke: Invoke, private listen: Listen, private requestId: () => string = () => crypto.randomUUID()) {}
   onOutput(cb: (event: TerminalOutputEvent) => void) { this.outputs.add(cb); return () => { this.outputs.delete(cb); }; }
   onExit(cb: (event: TerminalExitEvent) => void) { this.exits.add(cb); return () => { this.exits.delete(cb); }; }
   onError(cb: (error: Error) => void) { this.errors.add(cb); return () => { this.errors.delete(cb); }; }
   onRefresh(cb: () => void) { this.refreshes.add(cb); return () => { this.refreshes.delete(cb); }; }
   retain(id: string): () => void {
     this.dispose();
-    const owner: Owner = { id, live: true, connected: true, outputs: new Map(), exits: new Map(), queues: new Map(), ready: Promise.resolve() };
+    const owner: Owner = { id, live: true, bridgeConnected: true, terminalConnected: true, connectionRevision: 0, outputs: new Map(), exits: new Map(), queues: new Map(), ready: Promise.resolve() };
     this.owner = owner;
     owner.ready = this.listen(value => { if (this.current(owner)) this.frame(owner, value); }, (connected = true) => {
       if (!this.current(owner)) return;
-      owner.connected = connected;
-      if (!connected) {
-        for (const queue of owner.queues.values()) this.drop(queue, stale());
-        this.report(owner, new Error("终端连接已断开，已取消待发送输入；请等待连接恢复后重试。"));
-        return;
-      }
-      // Coalesced by snapshot() per terminal. Metadata refresh does not replace
-      // the painted xterm or select a different terminal.
-      for (const terminal of owner.outputs.keys()) void this.snapshot(owner, terminal).catch(error => this.report(owner, error));
-      this.refreshes.forEach(cb => cb());
+      owner.bridgeConnected = connected;
+      this.connectionChanged(owner, connected);
+    }, (session, connected) => {
+      if (!this.current(owner) || session !== owner.id || owner.terminalConnected === connected) return;
+      owner.terminalConnected = connected;
+      this.connectionChanged(owner, connected);
     }).then(off => { if (this.current(owner)) owner.off = off; else off(); });
     // Async listener rejection must be observable by commands, but never become
     // an unhandled rejection if the dock unmounts before issuing a command.
@@ -62,7 +59,23 @@ export class TerminalTransport {
     return () => { if (this.owner === owner) this.dispose(); };
   }
   private current(owner: Owner) { return owner.live && this.owner === owner; }
-  private check(owner: Owner) { if (!this.current(owner) || !owner.connected) throw stale(); }
+  private check(owner: Owner) { if (!this.current(owner) || !owner.bridgeConnected || !owner.terminalConnected) throw stale(); }
+  private connectionChanged(owner: Owner, connected: boolean) {
+    if (!connected) {
+      owner.connectionRevision++;
+      for (const queue of owner.queues.values()) this.drop(queue, stale());
+      for (const state of owner.outputs.values()) { state.recovering = undefined; state.pending = []; }
+      this.report(owner, new Error("终端连接已断开，已取消待发送输入；请等待连接恢复后重试。"));
+      return;
+    }
+    if (!owner.bridgeConnected) return;
+    // Coalesced by snapshot() per terminal. Metadata refresh also detects a
+    // terminal that exited while the direct connection was unavailable.
+    if (owner.terminalConnected) {
+      for (const terminal of owner.outputs.keys()) void this.snapshot(owner, terminal).catch(error => this.report(owner, error));
+    }
+    this.refreshes.forEach(cb => cb());
+  }
   private capture(id: string) { const owner = this.owner; if (!owner || owner.id !== id || !owner.live) throw stale(); return owner; }
   private report(owner: Owner, value: unknown) { if (this.current(owner)) this.errors.forEach(cb => cb(value instanceof Error ? value : new Error(String(value)))); }
   private drop(queue: Queue, error: unknown) { queue.closed = true; for (const job of queue.jobs.splice(0)) { queue.bytes -= job.bytes; job.reject(error); } }
@@ -94,7 +107,7 @@ export class TerminalTransport {
     return true;
   }
   private frame(owner: Owner, frame: Frame) {
-    if (frame.protocolVersion !== 1 || frame.sessionId !== owner.id) return;
+    if (frame.protocolVersion !== 1 || frame.sessionId !== owner.id || !owner.terminalConnected) return;
     try {
       if (frame.eventKind === "terminal_output") {
         const value = frame.payload as BridgeTerminalOutputView;
@@ -123,6 +136,7 @@ export class TerminalTransport {
   private snapshot(owner: Owner, id: string): Promise<void> {
     const state = this.state(owner, id);
     if (state.recovering) return state.recovering;
+    const revision = owner.connectionRevision;
     const request = (async () => {
       await owner.ready;
       this.check(owner);
@@ -131,7 +145,7 @@ export class TerminalTransport {
       for (let attempt = 0; attempt < 2; attempt++) {
         const result = await this.invoke<BridgeTerminalOutputResponse>("bridge_terminal_output", { sessionId: owner.id, terminalId: id });
         this.check(owner);
-        if (owner.outputs.get(id) !== state) throw stale();
+        if (owner.connectionRevision !== revision || owner.outputs.get(id) !== state) throw stale();
         if (result.protocolVersion !== 1 || result.output.id !== id) throw new Error("终端快照不匹配，请重新加载终端。");
         const bytes = output(result.output);
         if (state.end === null || result.output.start > state.end) this.emit(id, bytes, true);
@@ -150,10 +164,14 @@ export class TerminalTransport {
   async workspace(id: string) {
     const owner = this.capture(id);
     await owner.ready;
-    this.check(owner);
+    // A successful native workspace request can establish a new terminal
+    // subscription after background reconnect attempts have ended.
+    if (!this.current(owner) || !owner.bridgeConnected) throw stale();
+    const revision = owner.connectionRevision;
     const result = await this.invoke<BridgeTerminalWorkspaceResponse>("bridge_terminal_workspace", { sessionId: id });
-    this.check(owner);
+    if (!this.current(owner) || !owner.bridgeConnected || owner.connectionRevision !== revision) throw stale();
     if (result.protocolVersion !== 1 || result.workspace.sessions.length > 10) throw new Error("终端列表不匹配，请重新加载终端。");
+    if (result.workspace.available && !result.workspace.readOnly) owner.terminalConnected = true;
     const ids = new Set(result.workspace.sessions.map(item => item.id));
     for (const terminal of owner.outputs.keys()) if (!ids.has(terminal)) {
       owner.outputs.delete(terminal);
@@ -203,6 +221,7 @@ export class TerminalTransport {
     if (queue.closed && command !== "bridge_terminal_close") return Promise.reject(stale());
     if (queue.bytes + bytes > 256 * 1024 || queue.jobs.length >= 1024) return Promise.reject(busy());
     const request = { sessionId: id, terminalId, requestId: this.requestId(), ...fields };
+    const revision = owner.connectionRevision;
     const owned = queue;
     if (command === "bridge_terminal_close") this.drop(owned, stale());
     return new Promise<void>((resolve, reject) => {
@@ -212,6 +231,7 @@ export class TerminalTransport {
         this.check(owner);
         await this.invoke(command, request);
         this.check(owner);
+        if (owner.connectionRevision !== revision) throw stale();
         if (command === "bridge_terminal_close") {
           owner.exits.set(terminalId, { id: terminalId, exitCode: -1, removed: true });
           while (owner.exits.size > 10) owner.exits.delete(owner.exits.keys().next().value!);
