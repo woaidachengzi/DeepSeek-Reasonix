@@ -161,4 +161,16 @@ direct wire tests, and two tests of the native host transport passed.
 The Go bridge suite passed its live ConPTY and parent-death cases. The
 Windows x64 Tauri host passed a full cross-check. These runs cover the
 process and transport layers. Packaged AppImage and NSIS WebView
-acceptance and platform-level performance comparisons are still pending.
+acceptance remains pending.
+
+The same shell-marker benchmark ran five alternating pairs on each
+platform, with 12 create cycles and 100 warm exchanges per backend in
+each pair. Values are medians of the run medians. The benchmark excludes
+WebView paint and provider calls. Compare the two backends within each
+platform because the guest and shell environments differ.
+
+| ARM64 platform | Go create, ready and close | Rust direct create, ready and close | Go warm input to output | Rust direct warm input to output |
+| --- | ---: | ---: | ---: | ---: |
+| macOS signed pilot | 6.9 ms | 24.5 ms | 253 µs | 163 µs |
+| Linux Alpine guest | 20.9 ms | 28.9 ms | 22.43 ms | 22.35 ms |
+| Windows 11 guest | 47.2 ms | 46.6 ms | 549 µs | 629 µs |
