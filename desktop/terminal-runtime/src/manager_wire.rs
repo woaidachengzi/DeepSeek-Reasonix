@@ -2,11 +2,14 @@
 //! already-admitted terminal operations, never renderer requests or auth.
 
 use crate::manager::{Error, Event, Manager, Spec};
-use crate::{manager_direct, manager_process, protocol, unix};
+use crate::{manager_direct, protocol};
+#[cfg(unix)]
+use crate::{manager_process, unix};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use std::io;
-use std::path::Path;
+#[cfg(unix)]
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError},
@@ -69,6 +72,7 @@ enum Operation {
     Revoke {
         epoch: u64,
     },
+    Endpoint {},
     Shutdown {},
 }
 
@@ -192,6 +196,8 @@ impl Writer {
     }
 
     fn drain(&self, receiver: Receiver<Vec<u8>>) -> io::Result<()> {
+        #[cfg(windows)]
+        let output = windows_control::Output::start()?;
         loop {
             if self.failed.load(Ordering::Acquire) {
                 return Err(io::ErrorKind::BrokenPipe.into());
@@ -208,10 +214,14 @@ impl Writer {
                     Err(RecvTimeoutError::Disconnected) => return Ok(()),
                 }
             };
+            #[cfg(unix)]
             self.write_frame(&data)?;
+            #[cfg(windows)]
+            output.write(data)?;
         }
     }
 
+    #[cfg(unix)]
     fn write_frame(&self, data: &[u8]) -> io::Result<()> {
         let deadline = Instant::now() + WRITE_TIMEOUT;
         let mut remaining = data;
@@ -246,12 +256,14 @@ impl Writer {
     }
 }
 
+#[cfg(any(unix, test))]
 #[derive(Default)]
 struct Lines {
     data: Vec<u8>,
     scanned: usize,
 }
 
+#[cfg(any(unix, test))]
 impl Lines {
     fn request(&mut self) -> io::Result<Option<Request>> {
         let Some(n) = self.data[self.scanned..]
@@ -335,6 +347,25 @@ fn dispatch(
             let direct = direct.ok_or_else(protocol::invalid)?;
             writer.reply(id, direct.revoke(epoch))?;
         }
+        Operation::Endpoint {} => {
+            #[cfg(windows)]
+            {
+                #[derive(Serialize)]
+                struct Endpoint {
+                    address: String,
+                }
+                writer.reply(
+                    id,
+                    direct
+                        .map(|server| Endpoint {
+                            address: server.address().to_string(),
+                        })
+                        .ok_or(Error::Unavailable),
+                )?;
+            }
+            #[cfg(unix)]
+            writer.reply(id, Err::<(), _>(Error::Invalid))?;
+        }
         Operation::Shutdown {} => {
             if let Some(direct) = direct {
                 direct.fence()?;
@@ -346,41 +377,61 @@ fn dispatch(
     Ok(true)
 }
 
+#[cfg(unix)]
 pub fn run() -> io::Result<()> {
-    run_manager(None)
+    run_manager(Mode::Manager)
 }
 
+#[cfg(unix)]
 pub fn run_direct(path: &Path) -> io::Result<()> {
-    run_manager(Some(path))
+    run_manager(Mode::Direct(path.to_path_buf()))
 }
 
-fn run_manager(path: Option<&Path>) -> io::Result<()> {
-    unix::nonblocking(libc::STDIN_FILENO)?;
-    unix::nonblocking(libc::STDOUT_FILENO)?;
+#[cfg(windows)]
+pub fn run_direct_tcp() -> io::Result<()> {
+    run_manager(Mode::DirectTcp)
+}
+
+enum Mode {
+    #[cfg(unix)]
+    Manager,
+    #[cfg(unix)]
+    Direct(PathBuf),
+    #[cfg(windows)]
+    DirectTcp,
+}
+
+fn run_manager(mode: Mode) -> io::Result<()> {
+    setup_control()?;
     let (writer, output) = Writer::start()?;
     let sink = Arc::clone(&writer);
-    let hub = path.map(|_| Arc::new(manager_direct::Hub::default()));
-    let event_hub = hub.clone();
-    let manager = Arc::new(Manager::new(
-        |spec| {
-            manager_process::start(spec)
-                .map(|process| Arc::new(process) as Arc<dyn crate::manager::Process>)
-        },
-        move |event| {
-            if let Some(hub) = &event_hub {
-                hub.publish(event);
-            } else {
-                sink.event(event);
-            }
-        },
-    ));
-    let direct = match (path, hub) {
-        (Some(path), Some(hub)) => Some(manager_direct::Server::bind(
-            path,
+    let hub = Arc::new(manager_direct::Hub::default());
+    let direct_events = match &mode {
+        #[cfg(unix)]
+        Mode::Manager => None,
+        #[cfg(unix)]
+        Mode::Direct(_) => Some(Arc::clone(&hub)),
+        #[cfg(windows)]
+        Mode::DirectTcp => Some(Arc::clone(&hub)),
+    };
+    let manager = Arc::new(Manager::new(start_process, move |event| {
+        if let Some(hub) = &direct_events {
+            hub.publish(event);
+        } else {
+            sink.event(event);
+        }
+    }));
+    let direct = match mode {
+        #[cfg(unix)]
+        Mode::Manager => None,
+        #[cfg(unix)]
+        Mode::Direct(path) => Some(manager_direct::Server::bind(
+            &path,
             Arc::clone(&manager),
             hub,
         )?),
-        _ => None,
+        #[cfg(windows)]
+        Mode::DirectTcp => Some(manager_direct::Server::bind_tcp(Arc::clone(&manager), hub)?),
     };
     let result = serve(&manager, &writer, direct.as_ref());
     let direct_cleanup = direct.map_or(Ok(()), manager_direct::Server::stop);
@@ -403,22 +454,87 @@ fn run_manager(path: Option<&Path>) -> io::Result<()> {
         .and(flushed)
 }
 
+#[cfg(unix)]
+fn start_process(spec: Spec) -> io::Result<Arc<dyn crate::manager::Process>> {
+    manager_process::start(spec)
+        .map(|process| Arc::new(process) as Arc<dyn crate::manager::Process>)
+}
+
+#[cfg(windows)]
+fn start_process(spec: Spec) -> io::Result<Arc<dyn crate::manager::Process>> {
+    crate::windows_process::start(spec)
+}
+
+#[cfg(unix)]
+fn setup_control() -> io::Result<()> {
+    unix::nonblocking(libc::STDIN_FILENO)?;
+    unix::nonblocking(libc::STDOUT_FILENO)
+}
+
+#[cfg(unix)]
+pub(super) fn control_lost() -> bool {
+    let mut fds = [unix::fd(libc::STDIN_FILENO, 0)];
+    unix::poll(&mut fds, 0).is_err()
+        || fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+}
+
+#[cfg(unix)]
+fn read_control(buffer: &mut [u8]) -> io::Result<Option<usize>> {
+    let mut fds = [unix::fd(libc::STDIN_FILENO, libc::POLLIN)];
+    unix::poll(&mut fds, CONTROL_WAIT)?;
+    if fds[0].revents == 0 {
+        return Ok(None);
+    }
+    match unix::read(libc::STDIN_FILENO, buffer) {
+        Ok(count) => Ok(Some(count)),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(windows)]
+use windows_control::setup_control;
+
+#[cfg(windows)]
+pub(super) fn control_lost() -> bool {
+    windows_control::control_lost()
+}
+
 // True means an explicit shutdown command already attempted cleanup.
 fn serve(
     manager: &Manager,
     writer: &Writer,
     direct: Option<&manager_direct::Server>,
 ) -> io::Result<bool> {
+    #[cfg(unix)]
     let mut lines = Lines::default();
-    let mut last_id = 0;
+    #[cfg(unix)]
     let mut buffer = [0; 8192];
+    #[cfg(windows)]
+    let input = windows_control::Input::start()?;
+    let mut last_id = 0;
     loop {
         if writer.failed.load(Ordering::Acquire)
             || direct.is_some_and(manager_direct::Server::failed)
         {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        if let Some(request) = lines.request()? {
+        #[cfg(unix)]
+        let request = lines.request()?;
+        #[cfg(windows)]
+        let request = match input.next()? {
+            windows_control::ReadControl::Request(request) => Some(request),
+            windows_control::ReadControl::Idle => None,
+            windows_control::ReadControl::Eof => return Ok(false),
+        };
+        if let Some(request) = request {
             if request.id <= last_id {
                 return Err(protocol::invalid());
             }
@@ -428,22 +544,243 @@ fn serve(
             }
             continue;
         }
-        let mut fds = [unix::fd(libc::STDIN_FILENO, libc::POLLIN)];
-        unix::poll(&mut fds, CONTROL_WAIT)?;
-        if fds[0].revents == 0 {
-            continue;
+        #[cfg(unix)]
+        match read_control(&mut buffer)? {
+            Some(0) if lines.data.is_empty() => return Ok(false),
+            Some(0) => return Err(protocol::invalid()),
+            Some(n) => lines.data.extend_from_slice(&buffer[..n]),
+            None => {}
         }
-        match unix::read(libc::STDIN_FILENO, &mut buffer) {
-            Ok(0) if lines.data.is_empty() => return Ok(false),
-            Ok(0) => return Err(protocol::invalid()),
-            Ok(n) => lines.data.extend_from_slice(&buffer[..n]),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ) => {}
-            Err(error) => return Err(error),
+    }
+}
+
+#[cfg(windows)]
+mod windows_control {
+    use super::{protocol, Request, CONTROL_WAIT, MAX_REQUEST, WRITE_TIMEOUT};
+    use std::{
+        io::{self, BufRead, BufReader, Read},
+        os::windows::io::AsRawHandle,
+        ptr,
+        sync::{
+            atomic::{AtomicU8, Ordering},
+            mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
+        },
+        thread::{self, JoinHandle},
+        time::Duration,
+    };
+    use windows_sys::Win32::{
+        Foundation::{
+            SetHandleInformation, ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED,
+            HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+        },
+        Storage::FileSystem::{GetFileType, ReadFile, WriteFile, FILE_TYPE_PIPE},
+        System::{
+            Console::{GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
+            IO::CancelSynchronousIo,
+        },
+    };
+
+    const RUNNING: u8 = 0;
+    const EOF: u8 = 1;
+    const FAILED: u8 = 2;
+    // Each worker has exactly one inherited control reader. The direct
+    // admission path observes its EOF even during a blocked control operation.
+    static CONTROL: AtomicU8 = AtomicU8::new(RUNNING);
+
+    pub(super) fn setup_control() -> io::Result<()> {
+        for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE] {
+            // SAFETY: these calls query worker-owned standard handles. Clearing
+            // inheritance prevents a terminal child from keeping the pipe live.
+            unsafe {
+                let handle = GetStdHandle(which);
+                if handle.is_null()
+                    || handle == INVALID_HANDLE_VALUE
+                    || GetFileType(handle) != FILE_TYPE_PIPE
+                {
+                    return Err(protocol::invalid());
+                }
+                if SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
         }
+        Ok(())
+    }
+
+    pub(in crate::manager_wire) fn control_lost() -> bool {
+        CONTROL.load(Ordering::Acquire) != RUNNING
+    }
+
+    pub(super) enum ReadControl {
+        Request(Request),
+        Idle,
+        Eof,
+    }
+
+    pub(super) struct Input {
+        frames: Receiver<Request>,
+        thread: JoinHandle<()>,
+    }
+
+    impl Input {
+        pub(super) fn start() -> io::Result<Self> {
+            // Go normally sends one command and awaits its reply. Bounded
+            // overflow fails closed instead of hiding EOF behind a full queue.
+            let (send, frames) = mpsc::sync_channel(1);
+            let thread = thread::Builder::new()
+                .name("terminal-control-input".into())
+                .spawn(move || {
+                    let state = if Self::receive(&send).is_ok() {
+                        EOF
+                    } else {
+                        FAILED
+                    };
+                    CONTROL.store(state, Ordering::Release);
+                })?;
+            Ok(Self { frames, thread })
+        }
+
+        fn receive(send: &SyncSender<Request>) -> io::Result<()> {
+            // SAFETY: startup validated this worker-owned handle, and only this
+            // thread reads it until process exit.
+            let mut reader = BufReader::new(PipeReader(unsafe { GetStdHandle(STD_INPUT_HANDLE) }));
+            let mut bytes = Vec::new();
+            loop {
+                bytes.clear();
+                let count = reader
+                    .by_ref()
+                    .take((MAX_REQUEST + 2) as u64)
+                    .read_until(b'\n', &mut bytes)?;
+                if count == 0 {
+                    return Ok(());
+                }
+                if count > MAX_REQUEST + 1 || bytes.pop() != Some(b'\n') {
+                    return Err(protocol::invalid());
+                }
+                let request = serde_json::from_slice(&bytes).map_err(|_| protocol::invalid())?;
+                send.try_send(request)
+                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            }
+        }
+
+        pub(super) fn next(&self) -> io::Result<ReadControl> {
+            let frame = self
+                .frames
+                .recv_timeout(Duration::from_millis(CONTROL_WAIT as u64));
+            match CONTROL.load(Ordering::Acquire) {
+                EOF => Ok(ReadControl::Eof),
+                FAILED => Err(io::ErrorKind::BrokenPipe.into()),
+                _ => match frame {
+                    Ok(frame) => Ok(ReadControl::Request(frame)),
+                    Err(RecvTimeoutError::Timeout) => Ok(ReadControl::Idle),
+                    Err(RecvTimeoutError::Disconnected) => Err(io::ErrorKind::BrokenPipe.into()),
+                },
+            }
+        }
+    }
+
+    impl Drop for Input {
+        fn drop(&mut self) {
+            cancel(&self.thread);
+        }
+    }
+
+    struct PipeReader(HANDLE);
+
+    impl Read for PipeReader {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            let mut read = 0;
+            let size = bytes.len().min(u32::MAX as usize) as u32;
+            // SAFETY: the sole reader owns use of the inherited handle, and
+            // the buffer stays writable through the synchronous read.
+            let ok =
+                unsafe { ReadFile(self.0, bytes.as_mut_ptr(), size, &mut read, ptr::null_mut()) };
+            if ok != 0 {
+                return Ok(read as usize);
+            }
+            let error = io::Error::last_os_error();
+            match error.raw_os_error().map(|code| code as u32) {
+                Some(ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED) => Ok(0),
+                _ => Err(error),
+            }
+        }
+    }
+
+    pub(super) struct Output {
+        frames: SyncSender<Vec<u8>>,
+        result: Receiver<io::Result<()>>,
+        thread: JoinHandle<()>,
+    }
+
+    impl Output {
+        pub(super) fn start() -> io::Result<Self> {
+            let (frames, recv) = mpsc::sync_channel::<Vec<u8>>(1);
+            let (send, result) = mpsc::sync_channel(1);
+            let thread = thread::Builder::new()
+                .name("terminal-control-output".into())
+                .spawn(move || {
+                    // SAFETY: startup validated this worker-owned handle, and
+                    // only this thread writes it until process exit.
+                    let handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+                    for frame in recv {
+                        let result = write_pipe(handle, &frame);
+                        let failed = result.is_err();
+                        if send.send(result).is_err() || failed {
+                            break;
+                        }
+                    }
+                })?;
+            Ok(Self {
+                frames,
+                result,
+                thread,
+            })
+        }
+
+        pub(super) fn write(&self, data: Vec<u8>) -> io::Result<()> {
+            self.frames
+                .try_send(data)
+                .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            self.result
+                .recv_timeout(WRITE_TIMEOUT)
+                .map_err(|error| match error {
+                    RecvTimeoutError::Timeout => io::ErrorKind::TimedOut,
+                    RecvTimeoutError::Disconnected => io::ErrorKind::BrokenPipe,
+                })?
+        }
+    }
+
+    impl Drop for Output {
+        fn drop(&mut self) {
+            // Never join a stuck synchronous write. After cancellation no new
+            // frame is submitted, and worker exit releases the inherited pipe.
+            cancel(&self.thread);
+        }
+    }
+
+    fn cancel(thread: &JoinHandle<()>) {
+        // SAFETY: the JoinHandle owns this thread handle through the call.
+        // ERROR_NOT_FOUND is expected when the thread has no pending I/O.
+        unsafe { CancelSynchronousIo(thread.as_raw_handle()) };
+    }
+
+    fn write_pipe(handle: HANDLE, mut bytes: &[u8]) -> io::Result<()> {
+        while !bytes.is_empty() {
+            let mut written = 0;
+            let size = bytes.len().min(u32::MAX as usize) as u32;
+            // SAFETY: this thread owns use of the inherited output handle, and
+            // the buffer remains readable through the synchronous write.
+            if unsafe { WriteFile(handle, bytes.as_ptr(), size, &mut written, ptr::null_mut()) }
+                == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if written == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            bytes = &bytes[written as usize..];
+        }
+        Ok(())
     }
 }
 

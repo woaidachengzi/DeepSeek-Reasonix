@@ -1,23 +1,20 @@
 //! Private terminal data socket. Go alone admits creation and owns lease
 //! grants. The host can only act on an already-admitted terminal.
 use crate::manager::{Error, Event, Manager};
-use crate::manager_wire::{event_line, response_line};
-use crate::{protocol, unix};
+use crate::manager_wire::{control_lost, event_line, response_line};
+use crate::protocol;
+#[cfg(unix)]
+use crate::unix;
 use base64::{engine::general_purpose::STANDARD, Engine};
+#[cfg(windows)]
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
-    fs, io,
+    io,
     io::{Read, Write},
     net::Shutdown,
-    os::fd::AsRawFd,
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{FileTypeExt, MetadataExt},
-        net::{UnixListener, UnixStream},
-    },
-    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
@@ -26,8 +23,35 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[cfg(unix)]
+use std::{
+    fs,
+    os::{
+        fd::AsRawFd,
+        unix::{
+            ffi::OsStrExt,
+            fs::{FileTypeExt, MetadataExt},
+            net::{UnixListener as Listener, UnixStream as Socket},
+        },
+    },
+    path::{Path, PathBuf},
+};
+#[cfg(windows)]
+use std::{
+    net::{Ipv4Addr, SocketAddr, TcpListener as Listener, TcpStream as Socket},
+    os::windows::io::{AsRawSocket, FromRawSocket},
+    ptr,
+};
 use subtle::ConstantTimeEq;
+#[cfg(windows)]
+use windows_sys::Win32::Networking::WinSock::{
+    bind, listen, setsockopt, WSAGetLastError, WSAPoll, WSASocketW, WSAStartup, AF_INET,
+    INVALID_SOCKET, IN_ADDR, IN_ADDR_0, IPPROTO_TCP, POLLRDNORM, POLLWRNORM, SOCKADDR_IN,
+    SOCKET_ERROR, SOCK_STREAM, SOL_SOCKET, SOMAXCONN, SO_EXCLUSIVEADDRUSE, WSADATA, WSAPOLLFD,
+    WSA_FLAG_NO_HANDLE_INHERIT,
+};
 
+#[cfg(unix)]
 const MAX_SOCKET_PATH: usize = 100;
 const MAX_CONNECTIONS: usize = 12;
 const MAX_REQUEST: usize = 96 << 10;
@@ -38,7 +62,16 @@ const POLL_MS: i32 = 25;
 const READ_TIMEOUT: Duration = Duration::from_secs(1);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const FENCE_TIMEOUT: Duration = Duration::from_secs(4);
+#[cfg(unix)]
 const LOST_PEER: i16 = libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
+#[cfg(unix)]
+const READABLE: i16 = libc::POLLIN;
+#[cfg(unix)]
+const WRITABLE: i16 = libc::POLLOUT;
+#[cfg(windows)]
+const READABLE: i16 = POLLRDNORM;
+#[cfg(windows)]
+const WRITABLE: i16 = POLLWRNORM;
 
 #[derive(Deserialize)]
 struct Request {
@@ -47,6 +80,22 @@ struct Request {
     token: String,
     #[serde(flatten)]
     operation: Operation,
+}
+
+#[cfg(windows)]
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum Handshake {
+    Hello { epoch: u64, nonce: String },
+}
+
+#[cfg(windows)]
+#[derive(Serialize)]
+struct Proof<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    nonce: &'a str,
+    mac: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -161,7 +210,7 @@ pub(super) struct Hub {
 }
 
 struct Subscriber {
-    socket: UnixStream,
+    socket: Socket,
     queue: SyncSender<Vec<u8>>,
     identity: Arc<()>,
 }
@@ -184,7 +233,7 @@ impl Hub {
         }
     }
 
-    fn replace(&self, socket: &UnixStream) -> io::Result<(Arc<()>, Receiver<Vec<u8>>)> {
+    fn replace(&self, socket: &Socket) -> io::Result<(Arc<()>, Receiver<Vec<u8>>)> {
         let (queue, receiver) = mpsc::sync_channel(EVENT_QUEUE);
         let identity = Arc::new(());
         *lock(&self.subscriber) = Some(Subscriber {
@@ -374,10 +423,14 @@ impl Shared {
         self.changed.notify_all();
     }
 
-    fn handle(&self, socket: &UnixStream) -> io::Result<()> {
+    fn handle(&self, socket: &Socket) -> io::Result<()> {
         socket.set_nonblocking(true)?;
-        let line = read_request(socket)?;
-        let request: Request = serde_json::from_slice(&line).map_err(|_| protocol::invalid())?;
+        #[cfg(windows)]
+        socket.set_nodelay(true)?;
+        #[cfg(unix)]
+        let request = decode_request(socket)?;
+        #[cfg(windows)]
+        let request = self.authenticate(socket)?;
         if request.id != 1 {
             return Err(protocol::invalid());
         }
@@ -417,7 +470,46 @@ impl Shared {
         }
     }
 
-    fn subscribe(&self, socket: &UnixStream, request: &Request) -> io::Result<()> {
+    #[cfg(windows)]
+    fn authenticate(&self, socket: &Socket) -> io::Result<Request> {
+        let greeting = read_line(socket, 256)?;
+        let Handshake::Hello { epoch, nonce } =
+            serde_json::from_slice(&greeting).map_err(|_| protocol::invalid())?;
+        if !is_hex(&nonce) || control_lost() {
+            return Err(protocol::invalid());
+        }
+        let token = {
+            let lease = lock(&self.lease);
+            lease
+                .active
+                .as_ref()
+                .filter(|grant| grant.epoch == epoch)
+                .map(|grant| grant.token)
+                .ok_or_else(protocol::invalid)?
+        };
+        let server_nonce = random_nonce()?;
+        let mut proof = serde_json::to_vec(&Proof {
+            kind: "proof",
+            nonce: &server_nonce,
+            mac: proof_mac(&token, "server", epoch, &nonce, &server_nonce)?,
+        })
+        .map_err(|_| protocol::invalid())?;
+        proof.push(b'\n');
+        write_line(socket, &proof)?;
+        let mut request = decode_request(socket)?;
+        let client_mac = proof_mac(&token, "client", epoch, &nonce, &server_nonce)?;
+        if request.epoch != epoch
+            || !bool::from(client_mac.as_bytes().ct_eq(request.token.as_bytes()))
+        {
+            return Err(protocol::invalid());
+        }
+        // The capability never crosses the socket. Admit/subscribe recheck
+        // the real capability and epoch under the live lease after proof.
+        request.token = String::from_utf8(token.to_vec()).map_err(|_| protocol::invalid())?;
+        Ok(request)
+    }
+
+    fn subscribe(&self, socket: &Socket, request: &Request) -> io::Result<()> {
         if control_lost() {
             self.fence_now();
         }
@@ -436,7 +528,7 @@ impl Shared {
             loop {
                 match queue.recv_timeout(Duration::from_millis(POLL_MS as u64)) {
                     Ok(line) => write_line(socket, &line)?,
-                    Err(RecvTimeoutError::Timeout) if !peer_lost(socket.as_raw_fd()) => {}
+                    Err(RecvTimeoutError::Timeout) if !peer_lost(socket) => {}
                     Err(_) => return Ok(()),
                 }
             }
@@ -468,27 +560,55 @@ fn retryable(error: &io::Error) -> bool {
     )
 }
 
-fn peer_lost(fd: i32) -> bool {
-    let mut fds = [unix::fd(fd, 0)];
+#[cfg(unix)]
+fn peer_lost(socket: &Socket) -> bool {
+    let mut fds = [unix::fd(socket.as_raw_fd(), 0)];
     unix::poll(&mut fds, 0).is_err() || fds[0].revents & LOST_PEER != 0
 }
 
-fn control_lost() -> bool {
-    peer_lost(libc::STDIN_FILENO)
+#[cfg(windows)]
+fn peer_lost(socket: &Socket) -> bool {
+    // The client cannot send another frame after subscription. EOF, errors
+    // or unexpected input all disconnect this subscriber.
+    !matches!(socket.peek(&mut [0]), Err(error) if retryable(&error))
 }
 
-fn wait_socket(fd: i32, event: i16, deadline: Instant) -> io::Result<()> {
+fn wait_socket(socket: &Socket, event: i16, deadline: Instant) -> io::Result<()> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return Err(io::ErrorKind::TimedOut.into());
     }
-    unix::poll(
-        &mut [unix::fd(fd, event)],
-        remaining.as_millis().max(1) as i32,
-    )
+    let millis = remaining.as_millis().max(1) as i32;
+    #[cfg(unix)]
+    return unix::poll(&mut [unix::fd(socket.as_raw_fd(), event)], millis);
+    #[cfg(windows)]
+    poll_socket(socket.as_raw_socket(), event, millis)
 }
 
-fn read_request(mut socket: &UnixStream) -> io::Result<Vec<u8>> {
+#[cfg(windows)]
+fn poll_socket(
+    socket: std::os::windows::io::RawSocket,
+    events: i16,
+    millis: i32,
+) -> io::Result<()> {
+    let mut entry = WSAPOLLFD {
+        fd: socket as usize,
+        events,
+        revents: 0,
+    };
+    // SAFETY: the caller owns a live socket for this poll, and `entry` is
+    // writable for one WSAPOLLFD through the call.
+    if unsafe { WSAPoll(&mut entry, 1, millis) } == SOCKET_ERROR {
+        return Err(socket_error());
+    }
+    Ok(())
+}
+
+fn decode_request(socket: &Socket) -> io::Result<Request> {
+    serde_json::from_slice(&read_line(socket, MAX_REQUEST)?).map_err(|_| protocol::invalid())
+}
+
+fn read_line(mut socket: &Socket, limit: usize) -> io::Result<Vec<u8>> {
     let deadline = Instant::now() + READ_TIMEOUT;
     let mut data = Vec::new();
     let mut buffer = [0; 8192];
@@ -501,7 +621,7 @@ fn read_request(mut socket: &UnixStream) -> io::Result<Vec<u8>> {
             Ok(n) => {
                 let end = buffer[..n].iter().position(|byte| *byte == b'\n');
                 let take = end.unwrap_or(n);
-                if data.len() + take > MAX_REQUEST {
+                if data.len() + take > limit {
                     return Err(protocol::invalid());
                 }
                 data.extend_from_slice(&buffer[..take]);
@@ -509,15 +629,13 @@ fn read_request(mut socket: &UnixStream) -> io::Result<Vec<u8>> {
                     return Ok(data);
                 }
             }
-            Err(error) if retryable(&error) => {
-                wait_socket(socket.as_raw_fd(), libc::POLLIN, deadline)?
-            }
+            Err(error) if retryable(&error) => wait_socket(socket, READABLE, deadline)?,
             Err(error) => return Err(error),
         }
     }
 }
 
-fn write_line(mut socket: &UnixStream, mut line: &[u8]) -> io::Result<()> {
+fn write_line(mut socket: &Socket, mut line: &[u8]) -> io::Result<()> {
     let deadline = Instant::now() + WRITE_TIMEOUT;
     while !line.is_empty() {
         if Instant::now() >= deadline {
@@ -526,26 +644,26 @@ fn write_line(mut socket: &UnixStream, mut line: &[u8]) -> io::Result<()> {
         match socket.write(line) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
             Ok(n) => line = &line[n..],
-            Err(error) if retryable(&error) => {
-                wait_socket(socket.as_raw_fd(), libc::POLLOUT, deadline)?
-            }
+            Err(error) if retryable(&error) => wait_socket(socket, WRITABLE, deadline)?,
             Err(error) => return Err(error),
         }
     }
     Ok(())
 }
 
-fn reply<T: Serialize>(socket: &UnixStream, result: Result<T, Error>) -> io::Result<()> {
+fn reply<T: Serialize>(socket: &Socket, result: Result<T, Error>) -> io::Result<()> {
     write_line(socket, &response_line(1, result)?)
 }
 
+#[cfg(unix)]
 struct SocketPath {
     path: PathBuf,
     identity: (u64, u64),
 }
 
+#[cfg(unix)]
 impl SocketPath {
-    fn bind(path: &Path) -> io::Result<(Self, UnixListener)> {
+    fn bind(path: &Path) -> io::Result<(Self, Listener)> {
         if !path.is_absolute() || path.as_os_str().as_bytes().len() > MAX_SOCKET_PATH {
             return Err(protocol::invalid());
         }
@@ -562,7 +680,7 @@ impl SocketPath {
         // the response writer cannot create files and no child is running.
         let listener = unsafe {
             let previous_mask = libc::umask(0o177);
-            let listener = UnixListener::bind(path);
+            let listener = Listener::bind(path);
             libc::umask(previous_mask);
             listener
         }?;
@@ -582,6 +700,7 @@ impl SocketPath {
     }
 }
 
+#[cfg(unix)]
 impl Drop for SocketPath {
     fn drop(&mut self) {
         if fs::symlink_metadata(&self.path).is_ok_and(|info| {
@@ -595,12 +714,47 @@ impl Drop for SocketPath {
 pub(super) struct Server {
     shared: Arc<Shared>,
     accept: thread::JoinHandle<()>,
+    #[cfg(unix)]
     _socket: SocketPath,
+    #[cfg(windows)]
+    address: SocketAddr,
 }
 
 impl Server {
+    #[cfg(unix)]
     pub(super) fn bind(path: &Path, manager: Arc<Manager>, hub: Arc<Hub>) -> io::Result<Self> {
         let (socket, listener) = SocketPath::bind(path)?;
+        let (shared, accept) = Self::start(listener, manager, hub)?;
+        Ok(Self {
+            shared,
+            accept,
+            _socket: socket,
+        })
+    }
+
+    #[cfg(windows)]
+    pub(super) fn bind_tcp(manager: Arc<Manager>, hub: Arc<Hub>) -> io::Result<Self> {
+        let listener = bind_loopback()?;
+        let address = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let (shared, accept) = Self::start(listener, manager, hub)?;
+        Ok(Self {
+            shared,
+            accept,
+            address,
+        })
+    }
+
+    #[cfg(windows)]
+    pub(super) fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    fn start(
+        listener: Listener,
+        manager: Arc<Manager>,
+        hub: Arc<Hub>,
+    ) -> io::Result<(Arc<Shared>, thread::JoinHandle<()>)> {
         let shared = Arc::new(Shared {
             manager,
             hub,
@@ -613,11 +767,7 @@ impl Server {
         let accept = thread::Builder::new()
             .name("terminal-direct-accept".into())
             .spawn(move || accept_connections(listener, worker))?;
-        Ok(Self {
-            shared,
-            accept,
-            _socket: socket,
-        })
+        Ok((shared, accept))
     }
 
     pub(super) fn grant(&self, epoch: u64, token: &str) -> Result<(), Error> {
@@ -684,7 +834,7 @@ impl Server {
     }
 }
 
-fn accept_connections(listener: UnixListener, shared: Arc<Shared>) {
+fn accept_connections(listener: Listener, shared: Arc<Shared>) {
     loop {
         if control_lost() {
             shared.fence_now();
@@ -707,15 +857,127 @@ fn accept_connections(listener: UnixListener, shared: Arc<Shared>) {
                         let _ = connection.0.handle(&socket);
                     });
             }
-            Err(error) if retryable(&error) => {
-                if unix::poll(&mut [unix::fd(listener.as_raw_fd(), libc::POLLIN)], POLL_MS).is_err()
-                {
-                    break;
-                }
-            }
+            Err(error) if retryable(&error) && wait_listener(&listener).is_ok() => {}
             Err(_) => break,
         }
     }
     shared.failed.store(true, Ordering::Release);
     shared.fence_now();
+}
+
+fn wait_listener(listener: &Listener) -> io::Result<()> {
+    #[cfg(unix)]
+    return unix::poll(&mut [unix::fd(listener.as_raw_fd(), READABLE)], POLL_MS);
+    #[cfg(windows)]
+    poll_socket(listener.as_raw_socket(), READABLE, POLL_MS)
+}
+
+#[cfg(windows)]
+fn bind_loopback() -> io::Result<Listener> {
+    static WINSOCK: OnceLock<Result<(), i32>> = OnceLock::new();
+    // SAFETY: WSAStartup writes one WSADATA. The worker owns this Winsock
+    // reference for its process lifetime, including accepted sockets.
+    WINSOCK
+        .get_or_init(|| {
+            let mut data = WSADATA::default();
+            match unsafe { WSAStartup(0x0202, &mut data) } {
+                0 => Ok(()),
+                error => Err(error),
+            }
+        })
+        .map_err(io::Error::from_raw_os_error)?;
+    // SAFETY: creates a fresh, unbound, noninheritable IPv4 TCP socket.
+    let socket = unsafe {
+        WSASocketW(
+            AF_INET.into(),
+            SOCK_STREAM,
+            IPPROTO_TCP,
+            ptr::null(),
+            0,
+            WSA_FLAG_NO_HANDLE_INHERIT,
+        )
+    };
+    if socket == INVALID_SOCKET {
+        return Err(socket_error());
+    }
+    // SAFETY: take unique ownership immediately so all error paths close it.
+    let listener = unsafe { Listener::from_raw_socket(socket as _) };
+    let enable = 1i32;
+    let address = SOCKADDR_IN {
+        sin_family: AF_INET,
+        sin_port: 0,
+        sin_addr: IN_ADDR {
+            S_un: IN_ADDR_0 {
+                S_addr: u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets()),
+            },
+        },
+        sin_zero: [0; 8],
+    };
+    // SAFETY: option and address buffers are readable and precisely sized.
+    // Exclusive use must be set before binding, so another local process
+    // cannot take over this live endpoint using SO_REUSEADDR.
+    unsafe {
+        if setsockopt(
+            socket,
+            SOL_SOCKET,
+            SO_EXCLUSIVEADDRUSE,
+            ptr::from_ref(&enable).cast(),
+            size_of::<i32>() as i32,
+        ) == SOCKET_ERROR
+            || bind(
+                socket,
+                ptr::from_ref(&address).cast(),
+                size_of::<SOCKADDR_IN>() as i32,
+            ) == SOCKET_ERROR
+            || listen(socket, SOMAXCONN as i32) == SOCKET_ERROR
+        {
+            return Err(socket_error());
+        }
+    }
+    Ok(listener)
+}
+
+#[cfg(windows)]
+fn socket_error() -> io::Error {
+    // SAFETY: reads the calling thread's Winsock error state.
+    io::Error::from_raw_os_error(unsafe { WSAGetLastError() })
+}
+
+#[cfg(windows)]
+fn is_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+#[cfg(windows)]
+fn random_nonce() -> io::Result<String> {
+    let mut bytes = [0u8; 32];
+    crate::windows_process::random_bytes(&mut bytes)?;
+    Ok(hex(&bytes))
+}
+
+#[cfg(windows)]
+fn proof_mac(
+    token: &[u8; 64],
+    label: &str,
+    epoch: u64,
+    client: &str,
+    server: &str,
+) -> io::Result<String> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(token).map_err(|_| protocol::invalid())?;
+    mac.update(format!("reasonix-terminal-v1|{label}|{epoch}|{client}|{server}").as_bytes());
+    Ok(hex(&mac.finalize().into_bytes()))
+}
+
+#[cfg(windows)]
+fn hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        encoded.push(HEX[usize::from(byte >> 4)] as char);
+        encoded.push(HEX[usize::from(byte & 0xf)] as char);
+    }
+    encoded
 }

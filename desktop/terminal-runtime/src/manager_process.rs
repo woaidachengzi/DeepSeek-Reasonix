@@ -457,7 +457,7 @@ impl Process for WorkerProcess {
         }
     }
 
-    fn wait(&self) -> io::Result<i32> {
+    fn wait(&self) -> io::Result<i64> {
         let status = self
             .state
             .changed
@@ -466,6 +466,7 @@ impl Process for WorkerProcess {
         status
             .exit
             .expect("worker result available")
+            .map(i64::from)
             .map_err(|_| unavailable())
     }
 

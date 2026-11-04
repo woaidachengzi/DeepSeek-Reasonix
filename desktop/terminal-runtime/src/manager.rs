@@ -5,13 +5,14 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
     fmt::Write as _,
-    fs::File,
-    io::{self, Read as _},
+    io,
     path::Path,
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+#[cfg(unix)]
+use std::{fs::File, io::Read as _};
 
 const SESSION_LIMIT: usize = 10;
 const INPUT_LIMIT: usize = 64 << 10;
@@ -35,7 +36,7 @@ pub(crate) trait Process: Send + Sync {
     fn read(&self, data: &mut [u8]) -> io::Result<usize>;
     fn write(&self, data: &[u8]) -> io::Result<usize>;
     fn resize(&self, columns: i64, rows: i64) -> io::Result<()>;
-    fn wait(&self) -> io::Result<i32>;
+    fn wait(&self) -> io::Result<i64>;
     fn close(&self) -> io::Result<()>;
 }
 
@@ -48,7 +49,7 @@ pub(crate) struct Session {
     pub cwd: String,
     pub created_at: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub exit_code: Option<i32>,
+    pub exit_code: Option<i64>,
     pub running: bool,
 }
 
@@ -65,7 +66,7 @@ pub(crate) struct Output {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Exit {
     pub id: String,
-    pub exit_code: i32,
+    pub exit_code: i64,
     pub removed: bool,
 }
 
@@ -149,8 +150,13 @@ fn valid_spec(spec: &Spec) -> bool {
         && valid_size(spec.columns, spec.rows)
         && !spec.args.iter().any(|arg| arg.contains('\0'))
         && spec.env.iter().all(|entry| {
+            let key_value = if cfg!(windows) {
+                entry.strip_prefix('=').unwrap_or(entry)
+            } else {
+                entry
+            };
             !entry.contains('\0')
-                && entry
+                && key_value
                     .split_once('=')
                     .is_some_and(|(key, _)| !key.is_empty())
         })
@@ -158,9 +164,12 @@ fn valid_spec(spec: &Spec) -> bool {
 
 fn terminal_id() -> Result<String> {
     let mut bytes = [0; 16];
+    #[cfg(unix)]
     File::open("/dev/urandom")
         .and_then(|mut random| random.read_exact(&mut bytes))
         .map_err(|_| Error::Unavailable)?;
+    #[cfg(windows)]
+    crate::windows_process::random_bytes(&mut bytes).map_err(|_| Error::Unavailable)?;
     let mut id = String::with_capacity(32);
     for byte in bytes {
         write!(id, "{byte:02x}").map_err(|_| Error::Unavailable)?;
@@ -588,7 +597,7 @@ mod tests {
     struct FixtureState {
         output: VecDeque<u8>,
         eof: bool,
-        exit: Option<i32>,
+        exit: Option<i64>,
         write_blocked: bool,
         writes: Vec<Vec<u8>>,
         sizes: Vec<(i64, i64)>,
@@ -645,7 +654,7 @@ mod tests {
             Ok(())
         }
 
-        fn wait(&self) -> io::Result<i32> {
+        fn wait(&self) -> io::Result<i64> {
             let state = self
                 .changed
                 .wait_while(lock(&self.state), |state| state.exit.is_none())
@@ -666,9 +675,19 @@ mod tests {
 
     fn spec() -> Spec {
         Spec {
-            path: "/bin/sh".into(),
+            path: if cfg!(windows) {
+                "C:/fixture/shell.exe"
+            } else {
+                "/bin/sh"
+            }
+            .into(),
             args: vec![],
-            dir: "/private/fixture".into(),
+            dir: if cfg!(windows) {
+                "C:/fixture"
+            } else {
+                "/private/fixture"
+            }
+            .into(),
             env: vec!["TERM=xterm-256color".into()],
             columns: 80,
             rows: 24,
@@ -708,7 +727,7 @@ mod tests {
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()));
         assert!(session.created_at > 0);
         let encoded = serde_json::to_value(&session).unwrap();
-        assert_eq!(encoded["cwd"], "/private/fixture");
+        assert_eq!(encoded["cwd"], spec().dir);
         assert!(encoded.get("createdAt").is_some());
         assert!(encoded.get("exitCode").is_none());
         let mut received = Vec::new();
