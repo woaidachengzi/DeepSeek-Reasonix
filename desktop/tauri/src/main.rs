@@ -48,7 +48,7 @@ mod native_ui_image_smoke;
 mod native_ui_message_copy_smoke;
 #[cfg(target_os = "macos")]
 mod native_ui_storage_smoke;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod native_ui_terminal_smoke;
 #[cfg(target_os = "macos")]
 mod native_window_smoke;
@@ -4361,6 +4361,9 @@ fn apply_menu_zoom(app: &tauri::AppHandle, factor: f64) {
 }
 
 fn setup_preview(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    let terminal_fixture = native_ui_terminal_smoke::PortableFixture::prepare(app.handle())
+        .map_err(std::io::Error::other)?;
     #[cfg(target_os = "macos")]
     app.manage(native_window_smoke::WindowSmokeState::default());
     #[cfg(target_os = "macos")]
@@ -4384,6 +4387,11 @@ fn setup_preview(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>>
         .find(|config| config.label == "main")
         .ok_or_else(|| std::io::Error::other("main window configuration missing"))?
         .clone();
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    if let Some(fixture) = terminal_fixture {
+        main_config.data_directory = Some(fixture.webview_directory());
+        app.manage(fixture);
+    }
     #[cfg(all(target_os = "macos", not(debug_assertions)))]
     {
         main_config.url = ui_origin::webview_url(app.handle()).map_err(std::io::Error::other)?;
@@ -4918,6 +4926,10 @@ fn main() {
             initial_presentation::runtime_ready(app);
             native_window_smoke::start_if_requested(app);
             native_profile_smoke::start_if_requested(app);
+        }
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        if matches!(event, tauri::RunEvent::Ready) {
+            native_ui_terminal_smoke::PortableFixture::start_if_requested(app);
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if matches!(event, tauri::RunEvent::Ready)

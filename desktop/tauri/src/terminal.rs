@@ -222,6 +222,11 @@ pub struct TerminalClient {
     direct: Option<(std::sync::Arc<direct::Registry>, direct::Sink)>,
 }
 impl TerminalClient {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) fn uses_direct_data(&self) -> bool {
+        self.direct.is_some()
+    }
+
     pub(crate) fn new(address: SocketAddr, token: String) -> Self {
         Self {
             address,
