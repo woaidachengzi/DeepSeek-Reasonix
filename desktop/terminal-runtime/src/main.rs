@@ -1,3 +1,6 @@
+mod manager;
+mod manager_process;
+mod manager_wire;
 mod protocol;
 mod unix;
 
@@ -16,7 +19,13 @@ const MAX_REPLY_BYTES: usize = 64 << 10;
 const DRAIN_TIME: Duration = Duration::from_millis(500);
 
 fn main() {
-    if run().is_err() {
+    let mut args = std::env::args_os().skip(1);
+    let result = match (args.next(), args.next()) {
+        (None, None) => run(),
+        (Some(mode), None) if mode == "--manager" => manager_wire::run(),
+        _ => Err(protocol::invalid()),
+    };
+    if result.is_err() {
         // OS paths and control input can contain private data.
         eprintln!("terminal worker stopped before completing the session");
         std::process::exit(1);
