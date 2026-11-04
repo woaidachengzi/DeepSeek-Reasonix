@@ -20,7 +20,8 @@ launcher = module("terminal_launcher", "launch-services-host.py")
 
 def receipt():
     return {**{key: True for key in ("ok", "realWebViewIPC", "xtermInputEvent", "realTTY", "utf8AnsiPainted",
-                                    "explicitCreateOnly", "collapseSamePTY", "explicitContextOnly", "closePIDGone", "switchPIDGone", "noModelHistory")},
+                                    "explicitCreateOnly", "collapseSamePTY", "explicitContextOnly", "closePIDGone",
+                                    "switchRetainedSamePTY", "switchRejectedForeignTerminal", "noModelHistory")},
             "shutdownPID": 12345}
 
 

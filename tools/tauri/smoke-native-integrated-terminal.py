@@ -22,7 +22,8 @@ spec.loader.exec_module(windows)
 
 def validate_receipt(receipt):
     fields = ("ok", "realWebViewIPC", "xtermInputEvent", "realTTY", "utf8AnsiPainted", "explicitCreateOnly",
-              "collapseSamePTY", "explicitContextOnly", "closePIDGone", "switchPIDGone", "noModelHistory")
+              "collapseSamePTY", "explicitContextOnly", "closePIDGone", "switchRetainedSamePTY",
+              "switchRejectedForeignTerminal", "noModelHistory")
     if not isinstance(receipt, dict) or any(receipt.get(key) is not True for key in fields):
         raise RuntimeError("native integrated terminal receipt incomplete")
     pid = receipt.get("shutdownPID")

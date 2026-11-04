@@ -1,4 +1,4 @@
-//! Opt-in real WKWebView -> registered IPC -> packaged Go -> PTY acceptance.
+//! Opt-in real WKWebView -> registered IPC -> packaged bridge -> PTY acceptance.
 //! DOM InputEvent exercises xterm's input handler, not a physical keyboard or
 //! clipboard. Only fresh runner-owned profiles and working directories are used.
 use crate::bridge::{BridgeSupervisor, OpenSessionRequest, RenameSessionRequest, SessionRequest};
@@ -165,8 +165,7 @@ pub fn run(app: &AppHandle, directory: &Path) -> Result<(), String> {
         (FIRST, "Terminal acceptance A"),
         (SECOND, "Terminal acceptance B"),
     ] {
-        // switch_session also admits the first open, while preserving the
-        // bridge's single-controller contract for the second fixture session.
+        // Each seeded session has a distinct runtime slot in the bridge pool.
         supervisor
             .switch_session(OpenSessionRequest {
                 session_id: id.into(),
@@ -183,10 +182,7 @@ pub fn run(app: &AppHandle, directory: &Path) -> Result<(), String> {
             .map_err(|error| format!("name terminal fixture {id}: {error}"))?;
     }
     check(app, "location.protocol === 'reasonix-preview:' && document.querySelector('.tauri-shell') && document.querySelector('.tauri-sidebar__new')?.disabled === false", "trusted initialized app")?;
-    click(
-        app,
-        ".tauri-sidebar__refresh[aria-label='刷新会话']",
-    )?;
+    click(app, ".tauri-sidebar__refresh[aria-label='刷新会话']")?;
     check(app, "[...document.querySelectorAll('.tauri-sidebar__session')].some(node => node.textContent.trim() === 'Terminal acceptance A')", "registered session list")?;
     select(app, "Terminal acceptance A")?;
     click(app, "[aria-label='切换终端面板']")?;
@@ -261,8 +257,41 @@ pub fn run(app: &AppHandle, directory: &Path) -> Result<(), String> {
     let switch_pid = owned_pid(app, FIRST, &switch_terminal, &workspace)?;
     select(app, "Terminal acceptance B")?;
     check(app, "!document.querySelector('.tauri-terminal-drawer') && !document.querySelector('.xterm-helper-textarea')", "conversation switch revokes old UI")?;
+    let client = supervisor.terminal_client()?;
+    if !client
+        .workspace(WorkspaceRequest {
+            session_id: SECOND.into(),
+        })?
+        .workspace
+        .sessions
+        .is_empty()
+        || client
+            .output(TargetRequest {
+                session_id: SECOND.into(),
+                terminal_id: switch_terminal.clone(),
+            })
+            .is_ok()
+    {
+        return Err("second conversation acquired the first terminal".into());
+    }
+    select(app, "Terminal acceptance A")?;
+    act(app, "const toggle=document.querySelector('[aria-label=\"切换终端面板\"]'); if (toggle.getAttribute('aria-expanded') !== 'true') toggle.click()")?;
+    check(app, &format!("document.querySelector('.xterm-rows')?.textContent.includes('owned-terminal:{switch_pid}')"), "restored original terminal after conversation switch")?;
+    let retained = client.workspace(WorkspaceRequest {
+        session_id: FIRST.into(),
+    })?;
+    if retained.workspace.sessions.len() != 1
+        || retained.workspace.sessions[0].id != switch_terminal
+        || !retained.workspace.sessions[0].running
+    {
+        return Err("conversation switch replaced the retained PTY".into());
+    }
+    input(app, "printf 'retained-'; printf 'terminal:%s\\n' \"$$\"\r")?;
+    check(app, &format!("document.querySelector('.xterm-rows')?.textContent.includes('retained-terminal:{switch_pid}')"), "retained shell accepted real xterm input")?;
+    click(app, ".terminal-session__close")?;
     gone(switch_pid)?;
     crate::native_window_smoke::record(app, "terminal-conversation-switched")?;
+    select(app, "Terminal acceptance B")?;
     click(app, "[aria-label='切换终端面板']")?;
     check(app, "document.querySelector('.terminal-panel__actions .terminal-icon-button')?.disabled === false", "second conversation terminal capability")?;
     act(app, "const select=document.querySelector('.terminal-shell-select'); select.value='sh'; select.dispatchEvent(new Event('change',{bubbles:true}))")?;
@@ -276,7 +305,8 @@ pub fn run(app: &AppHandle, directory: &Path) -> Result<(), String> {
         serde_json::json!({
             "ok": true, "realWebViewIPC": true, "xtermInputEvent": true, "realTTY": true,
             "utf8AnsiPainted": true, "explicitCreateOnly": true, "collapseSamePTY": true,
-            "explicitContextOnly": true, "closePIDGone": true, "switchPIDGone": true,
+            "explicitContextOnly": true, "closePIDGone": true, "switchRetainedSamePTY": true,
+            "switchRejectedForeignTerminal": true,
             "shutdownPID": shutdown_pid, "noModelHistory": true
         })
         .to_string(),
