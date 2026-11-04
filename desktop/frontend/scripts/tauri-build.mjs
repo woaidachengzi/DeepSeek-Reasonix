@@ -34,6 +34,8 @@ const nativeTarget = hostTriple.stdout.trim();
 const rustPtyArguments = resolveRustPtyBuild(rawArguments, process.platform, nativeTarget);
 const bundleArguments = rustPtyArguments ?? rawArguments;
 const { target: requestedTarget, windows: windowsBuild, extension, goEnv } = resolveBuildTarget(bundleArguments, nativeTarget);
+const defaultRunner = resolveBuildRunner({ target: requestedTarget, windows: windowsBuild }, nativeTarget, process.platform);
+const macOSBuild = requestedTarget.endsWith("-apple-darwin");
 const bridgeBinary = join(
   sidecarDirectory,
   `reasonix-desktop-bridge-${requestedTarget}${extension}`,
@@ -49,7 +51,7 @@ if (rustPtyArguments) {
   if (workerMetadata.error) throw workerMetadata.error;
   if (workerMetadata.status !== 0) throw new Error(`Could not resolve locked PTY worker dependencies: ${workerMetadata.stderr.trim()}`);
   const dependencies = lockedWorkerDependencies(JSON.parse(workerMetadata.stdout));
-  if (process.platform === "darwin") {
+  if (macOSBuild) {
     // The macOS pilot ships the Cua edition's existing notices. Their exact
     // crate coverage and target must match the locked worker dependencies.
     const noticesPath = join(repositoryRoot, "desktop", "cua-runtime", "generated-notices", "dependency-index.json");
@@ -64,7 +66,7 @@ if (rustPtyArguments) {
   } else {
     writeRustPtyNotices(join(workerTarget, "generated-notices"), requestedTarget, dependencies);
   }
-  const workerBuild = spawnSync("cargo", resolveRustPtyCargoCommand(windowsBuild, workerCargoArgs, workerTarget, requestedTarget), {
+  const workerBuild = spawnSync("cargo", resolveRustPtyCargoCommand(windowsBuild, workerCargoArgs, workerTarget, requestedTarget, defaultRunner), {
     cwd: repositoryRoot, stdio: "inherit",
   });
   if (workerBuild.error) throw workerBuild.error;
@@ -106,7 +108,6 @@ const frontendPlaceholder = join(repositoryRoot, "desktop", "frontend", "dist", 
 const placeholderBytes = existsSync(frontendPlaceholder) ? readFileSync(frontendPlaceholder) : null;
 // Tauri must sign the app before bundling the DMG. Signing only the standalone
 // .app after `tauri build` leaves the copy already sealed in the DMG invalid.
-const macOSBuild = requestedTarget.endsWith("-apple-darwin");
 const macOSProductName = macOSBuild ? resolveMacOSProductName(tauriDirectory, bundleArguments) : null;
 const adHocMacOSBuild = macOSBuild && !process.env.APPLE_SIGNING_IDENTITY;
 const cargoTargetDirectory = rustPtyArguments
@@ -127,7 +128,6 @@ if (macOSBuild) {
   if (!existsSync(macosDirectory)) symlinkSync("macos.noindex", macosDirectory, "dir");
   if (realpathSync(macosDirectory) !== realpathSync(storageDirectory)) throw new Error("macOS bundle alias points outside its expected storage directory");
 }
-const defaultRunner = resolveBuildRunner({ target: requestedTarget, windows: windowsBuild }, hostTriple.stdout.trim(), process.platform);
 if (defaultRunner && !bundleArguments.some(arg => arg === "--runner" || arg.startsWith("--runner="))) {
   bundleArguments.push("--runner", defaultRunner);
 }

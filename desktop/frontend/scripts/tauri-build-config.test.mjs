@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { resolveMacOSProductName, resolveRustPtyBuild, resolveRustPtyCargoCommand } from "./tauri-build-config.mjs";
-import { resolveBuildTarget } from "./tauri-build-target.mjs";
+import { resolveBuildRunner, resolveBuildTarget, resolveBundleDirectory } from "./tauri-build-target.mjs";
 import { lockedWorkerDependencies, writeRustPtyNotices } from "./tauri-build-pty-notices.mjs";
 
 test("signature verification follows the actual build flavor and config order", () => {
@@ -42,7 +42,6 @@ test("Rust PTY pilot is explicit and isolated on each native platform", () => {
   assert.throws(() => resolveRustPtyBuild(["--rust-pty"], "linux", "x86_64-unknown-linux-musl"), /native/);
   assert.throws(() => resolveRustPtyBuild(["--rust-pty"], "win32", "x86_64-pc-windows-gnu"), /native/);
   assert.throws(() => resolveRustPtyBuild(["--rust-pty"], "linux", windows), /native/);
-  assert.throws(() => resolveRustPtyBuild(["--rust-pty", "--target", "x86_64-pc-windows-msvc"], "darwin", mac));
   const macArgs = resolveRustPtyBuild(["--rust-pty"], "darwin", mac);
   const linuxArgs = resolveRustPtyBuild(["--rust-pty"], "linux", linux);
   const windowsArgs = resolveRustPtyBuild(["--rust-pty"], "win32", windows);
@@ -70,11 +69,31 @@ test("Rust PTY pilot is explicit and isolated on each native platform", () => {
   assert.equal(pilot.bundle.windows.nsis.startMenuFolder, pilot.productName);
 });
 
+test("Windows cross pilot uses the portable overlay and a target-specific output", () => {
+  const mac = "aarch64-apple-darwin";
+  for (const target of ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]) {
+    for (const flags of [["--target", target], [`--target=${target}`], ["-t", target]]) {
+      const args = resolveRustPtyBuild(["--rust-pty", ...flags], "darwin", mac);
+      assert.deepEqual(args, ["--config", "tauri.rust-pty.conf.json", "--target", target]);
+      const selection = resolveBuildTarget(args, mac);
+      assert.equal(selection.extension, ".exe");
+      assert.equal(resolveBuildRunner(selection, mac, "darwin"), "cargo-xwin");
+      const directory = join(tmpdir(), "reasonix-tauri");
+      assert.equal(resolveBundleDirectory(directory, args, target, "pilot-target"), join(directory, "pilot-target", target, "release", "bundle"));
+    }
+  }
+  for (const flags of [["--debug"], ["--target"], ["--target", mac], ["--target=x86_64-pc-windows-gnu"],
+    ["--target=x86_64-pc-windows-msvc", "--config", "other.json"], ["--rust-pty"]]) {
+    assert.throws(() => resolveRustPtyBuild(["--rust-pty", ...flags], "darwin", mac));
+  }
+});
+
 test("Windows worker static CRT flag is confined to the final executable", () => {
   const args = ["--manifest-path", "worker/Cargo.toml", "--locked", "--offline"];
   const command = resolveRustPtyCargoCommand(true, args, "target", "x86_64-pc-windows-msvc");
   assert.deepEqual(command, ["rustc", ...args, "--target-dir", "target", "--target", "x86_64-pc-windows-msvc",
     "--release", "--bin", "reasonix-terminal-runtime", "--", "-C", "target-feature=+crt-static"]);
+  assert.deepEqual(resolveRustPtyCargoCommand(true, args, "target", "x86_64-pc-windows-msvc", "cargo-xwin"), ["xwin", ...command]);
   assert.deepEqual(resolveRustPtyCargoCommand(false, args, "target", "x86_64-unknown-linux-gnu"), [
     "build", ...args, "--target-dir", "target", "--target", "x86_64-unknown-linux-gnu", "--release", "--bin", "reasonix-terminal-runtime",
   ]);
