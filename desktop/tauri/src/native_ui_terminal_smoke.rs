@@ -141,9 +141,15 @@ fn evaluate(app: &AppHandle, script: String) -> Result<bool, String> {
             let _ = send.try_send(outcome);
         })
         .map_err(|_| "schedule terminal WebView evaluation")?;
-    receive
-        .recv_timeout(Duration::from_secs(5))
-        .map_err(|_| "terminal WebView evaluation timed out")?
+    match receive.recv_timeout(Duration::from_secs(5)) {
+        Ok(result) => result,
+        // Wry queues the script without its callback until WebKit commits the
+        // page. Read-only checks can keep polling. UI actions still fail on
+        // a missing receipt and are never retried.
+        #[cfg(target_os = "linux")]
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(false),
+        Err(_) => Err("terminal WebView evaluation timed out".into()),
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -465,6 +471,15 @@ pub fn run(app: &AppHandle, directory: &Path) -> Result<(), String> {
     #[cfg(windows)]
     std::fs::write(workspace.join(WINDOWS_CWD_MARKER), b"")
         .map_err(|_| "create the private terminal workspace marker")?;
+    let workspace_root = workspace.to_string_lossy();
+    // The fixture keeps its canonical path for safety checks. For the local
+    // workspace request, use the drive path the Windows folder picker uses.
+    // cmd.exe can treat a verbatim path as a network working directory.
+    #[cfg(windows)]
+    let workspace_root = workspace_root
+        .strip_prefix(r"\\?\")
+        .filter(|path| path.as_bytes().get(1..3) == Some(b":\\"))
+        .ok_or("Windows terminal smoke needs a local drive workspace")?;
     let supervisor = app.state::<BridgeSupervisor>();
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     let backend = {
@@ -485,7 +500,7 @@ pub fn run(app: &AppHandle, directory: &Path) -> Result<(), String> {
         supervisor
             .switch_session(OpenSessionRequest {
                 session_id: id.into(),
-                workspace_root: Some(workspace.to_string_lossy().into_owned()),
+                workspace_root: Some(workspace_root.to_string()),
                 model_ref: None,
                 effort: None,
             })
