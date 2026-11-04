@@ -183,6 +183,68 @@ func TestUnnumberedContextLimitSkipsIdenticalRetry(t *testing.T) {
 	}
 }
 
+func TestPromptOnlyOverflowCompactsOnceAndPreservesCurrentAttachment(t *testing.T) {
+	const (
+		latest = "Analyze the attached screenshot"
+		image  = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg=="
+	)
+	apiErr := &provider.APIError{
+		Provider: "compatible", Status: 400,
+		Body: `{"error":{"message":"The prompt exceeds the model's context window of 393,216 tokens."}}`,
+	}
+	limit := provider.ParseContextLimitError(apiErr)
+	if limit == nil {
+		t.Fatal("provider did not recognize the prompt overflow")
+	}
+	for _, tc := range []struct {
+		name  string
+		retry error
+	}{
+		{name: "recovers"},
+		{name: "stops when the rebuilt prompt also exceeds the window", retry: limit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prov := &scriptedBudgetProvider{
+				policy: provider.ContextBudgetPolicy{
+					WindowMode: provider.ContextWindowShared, AutoOutputTokens: 384_000,
+					MaxOutputTokens: 384_000, LimitMode: provider.OutputLimitOmitWhenSafe,
+				},
+				errs: []error{limit, nil, tc.retry},
+			}
+			a := newBudgetAgent(t, prov)
+			history := foldableSessionOverForce(6).Messages
+			history[len(history)-1].Content = latest
+			history[len(history)-1].Images = []string{image}
+			a.sess.conversation.Replace(history)
+			before := a.sess.conversation.Snapshot()
+
+			got := a.streamWithSamplingRecovery(context.Background(), 1)
+			if !errors.Is(got.err, tc.retry) {
+				t.Fatalf("sampling error = %v, want %v", got.err, tc.retry)
+			}
+			if len(prov.reqs) != 3 || !requestContains(prov.reqs[1], "Compact the preceding conversation prefix") {
+				t.Fatalf("got %d requests; want one sampling request, one summary, then one retry", len(prov.reqs))
+			}
+			if sameProviderRequestExceptMaxTokens(prov.reqs[0], prov.reqs[2]) {
+				t.Fatal("recovery retried the same prompt")
+			}
+			for _, idx := range []int{0, 2} {
+				messages := prov.reqs[idx].Messages
+				last := messages[len(messages)-1]
+				if last.Role != provider.RoleUser || last.Content != latest || !reflect.DeepEqual(last.Images, []string{image}) {
+					t.Errorf("request %d lost the active user message or its attachment", idx)
+				}
+			}
+			if !reflect.DeepEqual(a.sess.conversation.Snapshot(), before) {
+				t.Error("recovery rewrote the original conversation")
+			}
+			if got := a.lastAdmission().ObservedWindow; got != 393_216 {
+				t.Errorf("reported window = %d, want 393216", got)
+			}
+		})
+	}
+}
+
 func TestContextLimitRecoveryPublishesUnknownGatewayBudget(t *testing.T) {
 	limit := &provider.ContextLimitError{
 		APIError:         &provider.APIError{Provider: "compatible", Status: 400, Body: "context"},

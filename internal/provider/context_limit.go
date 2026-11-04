@@ -18,6 +18,9 @@ type ContextLimitError struct {
 	RequestedTokens  int
 	PromptTokens     int
 	CompletionTokens int
+	// PromptExceedsWindow means the provider explicitly rejected the input
+	// itself without reporting its token count. Reducing output cannot help.
+	PromptExceedsWindow bool
 }
 
 // OutputLimitError is a provider-reported completion-token ceiling. It is
@@ -67,6 +70,7 @@ var (
 	contextLimitEnglishRe = regexp.MustCompile(`(?i)maximum context length is (\d+) tokens?\.?\s*however,\s*you requested (\d+) tokens? \((\d+) in the (?:messages|prompt), (\d+) in the completion\)`)
 	contextLimitPromptRe  = regexp.MustCompile(`(?i)prompt is too long:\s*(\d+) tokens? > (\d+) maximum`)
 	contextLimitSumRe     = regexp.MustCompile("(?i)input length and [`']?max_tokens[`']? exceed context limit:\\s*(\\d+)\\s*\\+\\s*(\\d+)\\s*>\\s*(\\d+)")
+	promptExceedsWindowRe = regexp.MustCompile(`(?i)^(?:the\s+)?prompt\s+exceeds\s+the\s+(?:model['’]s\s+)?context\s+window(?:\s+of\s+(\d{1,3}(?:,\d{3})+|\d+)\s+tokens?)?(?:[.!](?:\s|$)|$)`)
 	outputLimitRe         = regexp.MustCompile(`(?i)max_tokens\s*(?:is\s+too\s+large|too\s+large)\s*[:=]?\s*(\d+).*?(?:supports?|maximum|at\s+most)[^\d]*(\d+)`)
 )
 
@@ -222,6 +226,9 @@ func ParseContextLimitError(apiErr *APIError) *ContextLimitError {
 		} else if w, r, p, c, ok := parseContextLimitText(message); ok {
 			window, requested, prompt, completion = w, r, p, c
 		} else {
+			if limit := parsePromptExceedsWindow(apiErr, message); limit != nil {
+				return limit
+			}
 			// A bare overflow with no token numbers (Zhipu GLM 1261) is still
 			// provider-confirmed: trust it with an unknown window so consumers
 			// fall back to the configured window instead of resending as-is.
@@ -248,6 +255,24 @@ func ParseContextLimitError(apiErr *APIError) *ContextLimitError {
 		PromptTokens:     prompt,
 		CompletionTokens: completion,
 	}
+}
+
+// parsePromptExceedsWindow recognizes a direct provider assertion at the
+// start of a JSON error message or plain-text body. It does not infer a
+// prompt or requested token count from the reported ceiling.
+func parsePromptExceedsWindow(apiErr *APIError, message string) *ContextLimitError {
+	for _, text := range []string{message, apiErr.Body} {
+		match := promptExceedsWindowRe.FindStringSubmatch(strings.TrimSpace(text))
+		if len(match) != 2 {
+			continue
+		}
+		window := atoiStrict(strings.ReplaceAll(match[1], ",", ""))
+		if match[1] != "" && window == 0 {
+			continue
+		}
+		return &ContextLimitError{APIError: apiErr, WindowTokens: window, PromptExceedsWindow: true}
+	}
+	return nil
 }
 
 // isUnnumberedPromptTooLong matches provider overflow errors that carry no

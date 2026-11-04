@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 )
 
@@ -39,13 +40,22 @@ func QuotaErrorFromResponseWithIdentity(name, displayName, protocol string, stat
 func quotaErrorFromResponse(name, displayName, protocol string, status int, body string) *QuotaError {
 	var v struct {
 		Error struct {
-			Code    string `json:"code"`
-			Type    string `json:"type"`
-			Message string `json:"message"`
+			Code    json.RawMessage `json:"code"`
+			Type    string          `json:"type"`
+			Message string          `json:"message"`
 		} `json:"error"`
 	}
-	_ = json.Unmarshal([]byte(body), &v)
-	code := v.Error.Code
+	parseErr := json.Unmarshal([]byte(body), &v)
+	var code string
+	_ = json.Unmarshal(v.Error.Code, &code)
+	// MiMo's token-plan gateway uses the same HTTP status for a temporary
+	// limit and an exhausted allowance. Require all structured quota signals.
+	if parseErr == nil && status == http.StatusTooManyRequests &&
+		(code == "429" || string(v.Error.Code) == "429") &&
+		strings.EqualFold(strings.TrimSpace(v.Error.Type), "limitation") &&
+		strings.EqualFold(strings.TrimSpace(v.Error.Message), "quota exhausted") {
+		return &QuotaError{Provider: name, ProviderDisplayName: displayName, Protocol: protocol, Status: status, Code: "429"}
+	}
 	if code == "" {
 		code = v.Error.Type
 	}

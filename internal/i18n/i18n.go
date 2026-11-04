@@ -574,6 +574,7 @@ type Messages struct {
 	ProviderErrBadRequest          string // 400
 	ProviderErrRequestTooLarge     string // 413 — HTTP body limit, not a token count
 	ProviderErrContextOverflowFmt  string // 400/413/422 shared-window overflow with numbers
+	ProviderErrPromptOverflowFmt   string // prompt exceeds the reported context window, with no usage breakdown
 	ProviderErrAuth                string // 401 — no key configured / sent
 	ProviderErrAuthRejected        string // 401 — a key was sent but the server rejected it
 	ProviderErrModelFormatMismatch string // provider rejected the model on the selected wire format

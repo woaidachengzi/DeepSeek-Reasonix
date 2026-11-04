@@ -48,6 +48,50 @@ func TestParseContextLimitErrorGLMUnnumbered1261(t *testing.T) {
 	}
 }
 
+func TestParseContextLimitErrorPromptExceedsWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		body   string
+		window int
+	}{
+		{"nested error with code null and advice", `{"error":{"message":"The prompt exceeds the model's context window of 393,216 tokens. Shorten or compact the conversation and retry.","type":"invalid_request_error","code":null}}`, 393_216},
+		{"plain response with curly apostrophe", "Prompt exceeds the model’s context window of 393216 tokens.", 393_216},
+		{"window size omitted", "The prompt exceeds the context window.", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := &APIError{Status: http.StatusBadRequest, Body: tc.body, TraceID: "prompt-overflow"}
+			got := ParseContextLimitError(original)
+			if got == nil || !got.PromptExceedsWindow || got.WindowTokens != tc.window || errors.Unwrap(got) != original {
+				t.Fatalf("explicit prompt overflow = %+v, want window %d and original API error", got, tc.window)
+			}
+			if got.PromptTokens != 0 || got.RequestedTokens != 0 || got.CompletionTokens != 0 {
+				t.Fatalf("provider did not report token usage, got %+v", got)
+			}
+		})
+	}
+}
+
+func TestParseContextLimitErrorRejectsSimilarProse(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"ordinary 400", 400, `{"error":{"message":"Unable to determine the model's context window"}}`},
+		{"output limit", 400, `{"error":{"message":"The output exceeds the model's context window"}}`},
+		{"quoted input", 400, `{"error":{"message":"Invalid input: the prompt exceeds the model's context window of 393,216 tokens."}}`},
+		{"malformed ceiling", 400, `{"error":{"message":"The prompt exceeds the model's context window of 393,21 tokens."}}`},
+		{"gateway request size", 413, `<html><title>413 Request Entity Too Large</title><center>openresty</center></html>`},
+		{"authorization failure", 401, "The prompt exceeds the model's context window of 393,216 tokens."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ParseContextLimitError(&APIError{Status: tc.status, Body: tc.body}); got != nil {
+				t.Fatalf("non-overflow error parsed as %+v", got)
+			}
+		})
+	}
+}
+
 func TestParseContextLimitErrorRejectsMalformedAndNonContext(t *testing.T) {
 	if ParseContextLimitError(&APIError{Status: 400, Body: `{"error":{"message":"unpaired tool_calls"}}`}) != nil {
 		t.Fatal("non-context 400 must stay unparsed")

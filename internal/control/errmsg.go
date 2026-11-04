@@ -35,10 +35,15 @@ func explainError(err error) error {
 	if provider.IsConnReset(err) {
 		return &explainedError{msg: fmt.Sprintf("model stream disconnected before completion after retry attempts: %s. Check the provider/proxy connection, then retry or ask Reasonix to continue", err.Error()), cause: err}
 	}
-	// An overflow without token numbers has nothing to quote; the generic 400
-	// branch below keeps the provider's own reason instead of zeros.
+	// A prompt-only overflow quotes the known window without inventing usage.
+	// The generic branch below still handles older errors without any numbers.
 	if limit := provider.AsContextLimitError(err); limit != nil && limit.WindowTokens > 0 {
-		msg := fmt.Sprintf(i18n.M.ProviderErrContextOverflowFmt, limit.PromptTokens, limit.CompletionTokens, limit.RequestedTokens, limit.WindowTokens)
+		var msg string
+		if limit.PromptExceedsWindow {
+			msg = fmt.Sprintf(i18n.M.ProviderErrPromptOverflowFmt, limit.WindowTokens)
+		} else {
+			msg = fmt.Sprintf(i18n.M.ProviderErrContextOverflowFmt, limit.PromptTokens, limit.CompletionTokens, limit.RequestedTokens, limit.WindowTokens)
+		}
 		if reason := apiErrorReason(limit.APIError); reason != "" {
 			msg = fmt.Sprintf("%s\n%s", msg, reason)
 		}

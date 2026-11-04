@@ -117,6 +117,17 @@ func TestExplainError(t *testing.T) {
 		t.Errorf("an overflow without token numbers should keep the provider reason, got %q", unnumbered.Error())
 	}
 
+	promptOnly := &provider.ContextLimitError{
+		APIError:            &provider.APIError{Provider: "compatible", Status: 400, Body: `{"error":{"message":"The prompt exceeds the model's context window of 393,216 tokens."}}`},
+		WindowTokens:        393_216,
+		PromptExceedsWindow: true,
+	}
+	explained := explainError(promptOnly)
+	if !strings.Contains(explained.Error(), fmt.Sprintf(i18n.M.ProviderErrPromptOverflowFmt, 393_216)) ||
+		!errors.Is(explained, promptOnly) {
+		t.Errorf("prompt-only overflow should quote the window without inventing token counts, got %q", explained)
+	}
+
 	toolSchema := explainError(&provider.APIError{
 		Provider:    "mimo",
 		Status:      400,

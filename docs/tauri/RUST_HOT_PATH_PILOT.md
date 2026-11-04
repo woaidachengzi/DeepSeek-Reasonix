@@ -859,3 +859,32 @@ Production build, test typechecking, deterministic transcript tests, and the
 Chrome selection, scroll, and composer regressions passed. The separate
 cross-browser reader replay did not start because its pinned Playwright
 browser binaries were missing; the native WKWebView comparison ran separately.
+
+## Follow-up: skip an unused sampling fingerprint
+
+Ordinary requests below the context fold threshold still prepared a
+maintenance fingerprint over all visible messages. The fingerprint only
+affects compression and failed-view backoff. The request now skips it when
+there is no blocking receipt and no forced maintenance. A failed or blocked
+view still uses the original fingerprint and retry rules.
+
+Apple M4, Go 1.27.3, five alternating runs after warm-up. The baseline was
+`0292dcb79` with the same benchmark harness; only `context_manager.go` changed
+in the candidate. Values are median local request preparation, including the
+model-visible projection and admission. The cases do not call a model, encode
+the provider's HTTP body, or include any network time.
+
+| Synthetic request | Before | After |
+| --- | ---: | ---: |
+| 41 messages | 0.103 ms | 0.069 ms |
+| 1,001 messages | 2.362 ms | 1.739 ms |
+| 201 messages and a 2 MiB image data URL | 2.132 ms | 0.333 ms |
+
+```sh
+go test ./internal/agent -run '^$' -bench '^BenchmarkPrepareSamplingRequest$' -benchmem -benchtime=300ms -count=5
+```
+
+The receipt regression keeps same-view backoff in force and checks that a
+changed input on a later turn can reset it. The related context-manager race
+tests passed. First-token latency still includes provider and network time;
+these measurements establish only the change on the local side.

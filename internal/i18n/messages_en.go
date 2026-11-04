@@ -534,6 +534,7 @@ var English = Messages{
 	ProviderErrBadRequest:          "Malformed request (HTTP 400): the request body was rejected. This is likely a bug — please report it if it persists.",
 	ProviderErrRequestTooLarge:     "Request too large (HTTP 413): the request exceeds the server or gateway size limit. Compress images, remove attachments, or resend in a new chat.",
 	ProviderErrContextOverflowFmt:  "This request exceeds the shared context window: prompt %d + completion %d = %d tokens, but the window is %d. Compact, retry with a smaller output cap, fork, or rewind, then send again.",
+	ProviderErrPromptOverflowFmt:   "The input exceeds the model's %d-token context window. Shorten the input, compact the chat, or try again in a new chat.",
 	ProviderErrAuth:                "Authentication failed (HTTP 401): your API key is missing or unset. Add it to .env or run `reasonix setup`.",
 	ProviderErrAuthRejected:        "Authentication failed (HTTP 401): the server rejected your API key. It may be wrong or expired, or the provider hit a transient auth/quota issue — retried with backoff and still failed. Try again shortly, or check the key in .env / run `reasonix setup`.",
 	ProviderErrModelFormatMismatch: "Model/API format mismatch: the server does not support this model on the selected provider route. This is not an invalid API key; choose a provider route that supports the model.",

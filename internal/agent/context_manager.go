@@ -121,6 +121,16 @@ func (m ContextManager) prepareOnce(ctx context.Context, policy ContextPreparePo
 		est = policy.ObservedInputTokens
 		prepared.InputTokens = est
 	}
+	// Below the fold threshold, only a blocking receipt needs a fingerprint
+	// to determine whether to preserve progress. An empty hash conservatively
+	// matches any such receipt, so ordinary requests skip the transcript hash.
+	forceFold := policy.Force || policy.Trigger == CompactionTriggerManual || policy.Trigger == CompactionTriggerOverflow || est >= hard
+	if est < fold && !forceFold {
+		if blocked, _ := a.contextMaintenanceBlocked("", viewEst); !blocked {
+			a.resetCompactionProgress()
+			return prepared, nil
+		}
+	}
 	inputHash := a.contextMaintenanceInputHash(visible)
 	// Receipts back off sub-critical retries only. Above the ceiling, continue
 	// an incomplete summary checkpoint; when none exists, lossy rescue remains
@@ -142,8 +152,6 @@ func (m ContextManager) prepareOnce(ctx context.Context, policy ContextPreparePo
 	if a.sess.compaction.stuck && policy.Trigger == CompactionTriggerPressure && est < hard {
 		return prepared, nil
 	}
-	// One user trigger. Overflow is a one-shot physical recovery path only.
-	forceFold := policy.Force || policy.Trigger == CompactionTriggerManual || policy.Trigger == CompactionTriggerOverflow || est >= hard
 	if est < fold && !forceFold {
 		return prepared, nil
 	}
