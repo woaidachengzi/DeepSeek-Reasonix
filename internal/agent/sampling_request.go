@@ -77,7 +77,8 @@ func (a *Agent) prepareSamplingRequest(ctx context.Context) (_ samplingRequest, 
 	if err != nil {
 		return samplingRequest{}, err
 	}
-	if err := a.applyAdmissionToRequest(&frozen.req); err != nil {
+	var shape requestCalibrationShape
+	if err := a.applyAdmissionToRequestWithShape(&frozen.req, &shape); err != nil {
 		// One recovery preflight. Do not send the rejected request or loop here.
 		startProjectionVersion := a.currentProjectionVersion()
 		if _, perr := a.contextManager().Prepare(ctx, ContextPreparePolicy{
@@ -93,14 +94,12 @@ func (a *Agent) prepareSamplingRequest(ctx context.Context) (_ samplingRequest, 
 		if rerr != nil {
 			return samplingRequest{}, rerr
 		}
-		if aerr := a.applyAdmissionToRequest(&rebuilt.req); aerr != nil {
+		if aerr := a.applyAdmissionToRequestWithShape(&rebuilt.req, &shape); aerr != nil {
 			return samplingRequest{}, aerr
 		}
-		shape := a.requestCalibrationShape(rebuilt.req)
 		a.sess.output.activeReqShape.Store(&shape)
 		return samplingRequest{req: freezeProviderRequest(rebuilt.req)}, nil
 	}
-	shape := a.requestCalibrationShape(frozen.req)
 	a.sess.output.activeReqShape.Store(&shape)
 	return samplingRequest{req: freezeProviderRequest(frozen.req)}, nil
 }

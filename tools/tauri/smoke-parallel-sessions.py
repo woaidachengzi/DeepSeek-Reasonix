@@ -9,6 +9,7 @@ import json
 import os
 import plistlib
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -38,6 +39,8 @@ def wait_file(path, process):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app", type=Path, required=True)
+    parser.add_argument("--model-timing-output", type=Path,
+                        help="verify and save content-free timing from the actual bundled bridge")
     args = parser.parse_args()
     app = args.app.resolve(strict=True)
     with (app / "Contents/Info.plist").open("rb") as file:
@@ -55,7 +58,10 @@ def main():
         env = {name: value for name, value in os.environ.items() if name in ("PATH", "USER", "LOGNAME", "LANG", "LC_ALL", "__CF_USER_TEXT_ENCODING")}
         env.update(HOME=str(home), TMPDIR=str(temporary), REASONIX_HOME=str(core),
                    REASONIX_CACHE_HOME=str(root / "cache"), REASONIX_CREDENTIALS_STORE="file",
-                   REASONIX_TAURI_PROFILE_SMOKE="parallel")
+                   REASONIX_TAURI_PROFILE_SMOKE="parallel", DO_NOT_TRACK="1")
+        timing = root / "model-timing.jsonl"
+        if args.model_timing_output is not None:
+            env["REASONIX_MODEL_TIMING_FILE"] = str(timing)
         process = None
         with provider.NativeTaskProvider(core, temporary, host_death=True) as fixture:
             try:
@@ -92,11 +98,42 @@ def main():
                 result["providerRequests"] = fixture.requests
                 result["bothProvidersDisconnectedOnExit"] = True
                 result["sidecarCleanedOnExit"] = True
+                if args.model_timing_output is not None:
+                    result["modelTimingPublications"] = verify_model_timing(timing, args.model_timing_output)
                 print(json.dumps(result))
             finally:
                 if process is not None and process.poll() is None:
                     os.killpg(process.pid, signal.SIGTERM)
                     process.wait(timeout=10)
+
+
+def verify_model_timing(timing, output):
+    if not timing.is_file() or timing.stat().st_mode & 0o077:
+        raise RuntimeError("the bundled bridge did not create a private model timing file")
+    rows = [json.loads(line) for line in timing.read_text().splitlines()]
+    decoded = {}
+    published = {}
+    for row in rows:
+        key = (row.get("pid"), row.get("round"), row.get("sampling_attempt"))
+        if row["stage"] == "first_output":
+            stage = decoded
+        elif row["stage"] == "first_published_output":
+            stage = published
+        else:
+            continue
+        if key in stage:
+            raise RuntimeError("duplicate native model timing milestone")
+        stage[key] = row
+    if len(published) != 2 or decoded.keys() != published.keys():
+        raise RuntimeError("expected two matching decoded and published native milestones")
+    for key, row in published.items():
+        first = decoded[key]
+        if not all(key) or first["output_kind"] != "text" or row["output_kind"] != "text" or row["round_at_us"] < first["round_at_us"]:
+            raise RuntimeError("invalid native model timing join")
+    with timing.open("rb") as source, os.fdopen(os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as target:
+        shutil.copyfileobj(source, target)
+    return len(published)
+
 
 if __name__ == "__main__":
     main()

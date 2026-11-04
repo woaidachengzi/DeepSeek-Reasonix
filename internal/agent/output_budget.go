@@ -482,7 +482,11 @@ func (a *Agent) effectiveOutputBudget(req provider.Request) (int, bool, error) {
 }
 
 func (a *Agent) admitOutputBudget(req provider.Request) (contextAdmission, error) {
-	return a.admitOutputBudgetWithReserve(req, outputBudgetReserveForWindow(a.effectiveContextWindow()), false)
+	return a.admitOutputBudgetWithShape(req, nil)
+}
+
+func (a *Agent) admitOutputBudgetWithShape(req provider.Request, shape *requestCalibrationShape) (contextAdmission, error) {
+	return a.admitOutputBudgetWithReserve(req, outputBudgetReserveForWindow(a.effectiveContextWindow()), false, shape)
 }
 
 // outputBudgetReserveForWindow preserves the original safety ratio: the 8K
@@ -501,14 +505,14 @@ func outputBudgetReserveForWindow(window int) int {
 // as shared when an effective window exists: summary planning already makes
 // that conservative assumption, so execution must enforce the same contract.
 func (a *Agent) admitSummaryOutputBudget(req provider.Request) (contextAdmission, error) {
-	return a.admitOutputBudgetWithReserve(req, protocolReserveTokens, true)
+	return a.admitOutputBudgetWithReserve(req, protocolReserveTokens, true, nil)
 }
 
 func shouldUseSharedWindowForAdmission(mode provider.ContextWindowMode, observedWindow int, conservativeUnknown bool) bool {
 	return mode == provider.ContextWindowUnknown && (observedWindow > 0 || conservativeUnknown)
 }
 
-func (a *Agent) admitOutputBudgetWithReserve(req provider.Request, reserveTokens int, conservativeUnknown bool) (contextAdmission, error) {
+func (a *Agent) admitOutputBudgetWithReserve(req provider.Request, reserveTokens int, conservativeUnknown bool, shape *requestCalibrationShape) (contextAdmission, error) {
 	adm := contextAdmission{
 		ReserveTokens: reserveTokens,
 		LastRecovery:  a.lastAdmission().LastRecovery,
@@ -549,9 +553,16 @@ func (a *Agent) admitOutputBudgetWithReserve(req provider.Request, reserveTokens
 	adm.Source = admissionSource(req.MaxTokens, policy, learnedWindow)
 	if window <= 0 {
 		a.storeAdmission(adm)
+		if shape != nil {
+			*shape = a.requestCalibrationShape(req)
+		}
 		return adm, nil
 	}
-	est := a.estimatedRequestTokens(req)
+	requestShape := a.requestCalibrationShape(req)
+	if shape != nil {
+		*shape = requestShape
+	}
+	est := a.estimatedShapeTokens(requestShape)
 	adm.PromptTokens = est
 	physical := window - est - reserveTokens
 	adm.PhysicalRemaining = physical
@@ -608,10 +619,16 @@ func (a *Agent) admitOutputBudgetWithReserve(req provider.Request, reserveTokens
 }
 
 func (a *Agent) applyAdmissionToRequest(req *provider.Request) error {
+	return a.applyAdmissionToRequestWithShape(req, nil)
+}
+
+// The sampling path also needs the admitted message shape for later usage
+// calibration. Admission adjusts only MaxTokens, which is outside this shape.
+func (a *Agent) applyAdmissionToRequestWithShape(req *provider.Request, shape *requestCalibrationShape) error {
 	if a == nil || req == nil {
 		return nil
 	}
-	adm, err := a.admitOutputBudget(*req)
+	adm, err := a.admitOutputBudgetWithShape(*req, shape)
 	if err != nil {
 		return err
 	}

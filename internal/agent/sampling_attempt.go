@@ -29,16 +29,17 @@ func (a *Agent) runSamplingAttempt(ctx context.Context, turn int, sink event.Sin
 	return result
 }
 
-func (a *Agent) samplingAttemptSinks() (*deferredStreamSink, event.Sink) {
+func (a *Agent) samplingAttemptSinks(ctx context.Context, id string) (*deferredStreamSink, event.Sink) {
+	outer := modelPublicationSink(ctx, id, a.svc.sink)
 	// Buffer when missing reasoning can reject or replace the attempt. Protocols
 	// that adopt an empty fallback without retry must keep streaming live because
 	// their first response always wins.
 	replaySensitive := provider.RequiresToolCallReasoning(a.svc.prov) || provider.RequiresReasoningRoundTrip(a.svc.prov)
 	if replaySensitive && !provider.AllowsEmptyReasoningFallback(a.svc.prov) {
-		streamSink := newReasoningAwareStreamSink(a.svc.sink)
+		streamSink := newReasoningAwareStreamSink(outer)
 		return streamSink, streamSink
 	}
-	return nil, a.svc.sink
+	return nil, outer
 }
 
 // recordSamplingAttempt keeps the latest single-request shape separate from

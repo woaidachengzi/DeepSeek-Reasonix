@@ -27,6 +27,7 @@ type ModelTiming struct {
 	Outcome               string `json:"outcome,omitempty"`
 	Status                int    `json:"status,omitempty"`
 	ElapsedUS             int64  `json:"elapsed_us"`
+	RoundAtUS             *int64 `json:"round_at_us,omitempty"`
 	RequestBuildUS        *int64 `json:"request_build_us,omitempty"`
 	ConnectionAtUS        *int64 `json:"connection_at_us,omitempty"`
 	RequestWrittenAtUS    *int64 `json:"request_written_at_us,omitempty"`
@@ -39,9 +40,10 @@ type modelTimingKey struct{}
 type wireTimingKey struct{}
 
 type modelTimingScope struct {
-	observe func(ModelTiming)
-	round   uint64
-	attempt string
+	observe        func(ModelTiming)
+	round          uint64
+	roundStartedAt time.Time
+	attempt        string
 }
 
 var modelTimingSequence atomic.Uint64
@@ -99,6 +101,7 @@ func WithModelTimingRound(ctx context.Context) context.Context {
 		return ctx
 	}
 	scope.round, scope.attempt = modelTimingSequence.Add(1), ""
+	scope.roundStartedAt = time.Now()
 	return context.WithValue(ctx, modelTimingKey{}, scope)
 }
 
@@ -122,6 +125,21 @@ func BeginModelRetryTiming(ctx context.Context) func(error) {
 	return beginModelPhaseTiming(ctx, "agent_retry_wait")
 }
 
+// ModelPublicationTiming records output forwarded to the agent's outer event
+// sink. The caller captures when that call began and records it afterwards so
+// logging cannot delay the first published output itself.
+func ModelPublicationTiming(ctx context.Context, attempt string) func(stage, kind string, at time.Time) {
+	scope := modelTimingScopeOf(ctx)
+	if scope.observe == nil || scope.roundStartedAt.IsZero() {
+		return nil
+	}
+	return func(stage, kind string, at time.Time) {
+		elapsed := at.Sub(scope.roundStartedAt).Microseconds()
+		scope.observe(ModelTiming{Stage: stage, Round: scope.round, SamplingAttempt: attempt,
+			ElapsedUS: elapsed, RoundAtUS: &elapsed, OutputKind: kind})
+	}
+}
+
 func beginModelPhaseTiming(ctx context.Context, stage string) func(error) {
 	scope := modelTimingScopeOf(ctx)
 	if scope.observe == nil {
@@ -138,13 +156,14 @@ func beginModelPhaseTiming(ctx context.Context, stage string) func(error) {
 // wireTiming is owned by one adapter request (body serialization followed by
 // zero or more HTTP retries, then one reader goroutine on success).
 type wireTiming struct {
-	observe   func(ModelTiming)
-	base      ModelTiming
-	wireStart time.Time
-	headersAt time.Time
-	httpIndex int
-	first     bool
-	streamErr bool
+	observe        func(ModelTiming)
+	base           ModelTiming
+	roundStartedAt time.Time
+	wireStart      time.Time
+	headersAt      time.Time
+	httpIndex      int
+	first          bool
+	streamErr      bool
 }
 
 func WithWireModelTiming(ctx context.Context, adapter string) context.Context {
@@ -152,7 +171,7 @@ func WithWireModelTiming(ctx context.Context, adapter string) context.Context {
 	if scope.observe == nil {
 		return ctx
 	}
-	t := &wireTiming{observe: scope.observe, wireStart: time.Now(),
+	t := &wireTiming{observe: scope.observe, wireStart: time.Now(), roundStartedAt: scope.roundStartedAt,
 		base: ModelTiming{Round: scope.round, SamplingAttempt: scope.attempt,
 			Request: modelTimingSequence.Add(1), Adapter: adapter}}
 	return context.WithValue(ctx, wireTimingKey{}, t)
@@ -298,7 +317,13 @@ func (t *wireTiming) observeChunk(ctx context.Context, chunk Chunk) {
 		return
 	}
 	t.first = true
-	s := t.sample("first_output", t.headersAt, t.httpIndex)
+	at := time.Now()
+	s := t.base
+	s.Stage, s.HTTPAttempt, s.ElapsedUS = "first_output", t.httpIndex, at.Sub(t.headersAt).Microseconds()
+	if !t.roundStartedAt.IsZero() {
+		roundAt := at.Sub(t.roundStartedAt).Microseconds()
+		s.RoundAtUS = &roundAt
+	}
 	s.OutputKind = kind
 	t.observe(s)
 }

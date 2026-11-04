@@ -34,6 +34,41 @@ func TestPrepareBelowFoldRespectsFailedViewReceipt(t *testing.T) {
 	check(0) // A later, changed view can reset the old failure progress.
 }
 
+func TestSamplingCalibrationMatchesAdmittedRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		window int
+	}{{"clipped", 4000}, {"unknown_window", 0}} {
+		t.Run(tc.name, func(t *testing.T) {
+			const output = 8192
+			p := &policyWindowProvider{policy: provider.ContextBudgetPolicy{
+				WindowMode: provider.ContextWindowShared, LimitMode: provider.OutputLimitAlways, MaxOutputTokens: output,
+			}}
+			s := NewSession("system")
+			s.Add(provider.Message{Role: provider.RoleUser, Content: "Inspect this fixture 中文"})
+			a := New(p, tool.NewRegistry(), s, Options{ContextWindow: tc.window, MaxOutputTokens: output}, event.Discard)
+			prepared, err := a.prepareSamplingRequest(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			actual := a.sess.output.activeReqShape.Load()
+			want := a.requestCalibrationShape(prepared.req)
+			if actual == nil || *actual != want || want.cjkRunes != 2 {
+				t.Fatalf("calibration shape = %+v, want %+v for the final request", actual, want)
+			}
+			if tc.window == 0 && prepared.req.MaxTokens != output {
+				t.Fatalf("unknown window changed output cap to %d", prepared.req.MaxTokens)
+			}
+			if tc.window > 0 {
+				adm := a.lastAdmission()
+				if !adm.Clipped || prepared.req.MaxTokens != adm.PhysicalRemaining || adm.PromptTokens != a.estimatedShapeTokens(want) {
+					t.Fatalf("admitted max tokens = %d, admission = %+v", prepared.req.MaxTokens, adm)
+				}
+			}
+		})
+	}
+}
+
 // BenchmarkPrepareSamplingRequest measures the local boundary immediately
 // before provider streaming. It excludes session load, network and generation.
 func BenchmarkPrepareSamplingRequest(b *testing.B) {
