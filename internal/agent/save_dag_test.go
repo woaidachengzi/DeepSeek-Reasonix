@@ -2,6 +2,7 @@ package agent
 
 import (
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,21 @@ import (
 	"reasonix/internal/provider"
 	"reasonix/internal/store"
 )
+
+func TestDAGStorageEqualityPreservesJSONRepresentation(t *testing.T) {
+	persisted := provider.Message{Role: provider.RoleAssistant, ID: "disk", Content: "reply"}
+	snapshot := persisted
+	snapshot.ID = "local"
+	snapshot.Images = []string{}
+	if !sameDAGStorageMessage(persisted, snapshot) {
+		t.Fatal("local IDs and omitted empty slices should not cause a transcript rewrite")
+	}
+	persisted.RequestUsage = &provider.Usage{CacheWriteBilledTokens: math.Copysign(0, -1)}
+	snapshot.RequestUsage = &provider.Usage{}
+	if sameDAGStorageMessage(persisted, snapshot) {
+		t.Fatal("an encoded usage change must not be skipped as an identical message")
+	}
+}
 
 func dagSavedSession(t *testing.T, path string, contents ...string) *Session {
 	t.Helper()

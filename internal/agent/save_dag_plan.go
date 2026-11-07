@@ -2,6 +2,8 @@ package agent
 
 import (
 	"encoding/json"
+	"math"
+	"reflect"
 	"time"
 
 	"reasonix/internal/provider"
@@ -111,7 +113,7 @@ func diffDAGTranscript(persisted, msgs []provider.Message, mode sessionSaveMode)
 	d := dagDiff{rewriteAt: -1, adopted: map[string]string{}}
 	for d.k < len(persisted) && d.k < len(msgs) {
 		if persisted[d.k].ID != msgs[d.k].ID {
-			if !messagesEqualForStorage(persisted[d.k], msgs[d.k]) {
+			if !sameDAGStorageMessage(persisted[d.k], msgs[d.k]) {
 				break
 			}
 			d.adopted[msgs[d.k].ID] = persisted[d.k].ID
@@ -120,7 +122,7 @@ func diffDAGTranscript(persisted, msgs []provider.Message, mode sessionSaveMode)
 		d.k++
 	}
 	for i := 0; i < d.k && d.rewriteAt < 0; i++ {
-		if messagesEqualForStorage(msgs[i], persisted[i]) {
+		if sameDAGStorageMessage(persisted[i], msgs[i]) {
 			continue
 		}
 		switch {
@@ -138,6 +140,20 @@ func diffDAGTranscript(persisted, msgs []provider.Message, mode sessionSaveMode)
 		d.k = d.rewriteAt
 	}
 	return d
+}
+
+// Both DAG save paths serialize the snapshot for its digest before diffing.
+// Equal values therefore match its validated storage encoding. Keep the JSON
+// comparison for values that differ in Go but encode identically (e.g. omitted
+// nil and empty slices).
+func sameDAGStorageMessage(persisted, snapshot provider.Message) bool {
+	// Go equality treats signed zero as equal, but JSON preserves its sign.
+	if persisted.RequestUsage != nil && snapshot.RequestUsage != nil &&
+		math.Signbit(persisted.RequestUsage.CacheWriteBilledTokens) != math.Signbit(snapshot.RequestUsage.CacheWriteBilledTokens) {
+		return messagesEqualForStorage(persisted, snapshot)
+	}
+	return reflect.DeepEqual(messageForSessionIdentity(persisted), messageForSessionIdentity(snapshot)) ||
+		messagesEqualForStorage(persisted, snapshot)
 }
 
 // moveHead decides whether the save continues the head in place, rewinds it
