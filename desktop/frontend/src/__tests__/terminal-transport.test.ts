@@ -117,7 +117,7 @@ function fixture() {
   oldInput.resolve({});
   assert.deepEqual(await Promise.all([writing, queued]), ["stale", "stale"]);
   assert.equal(f.calls.filter(call => call.command === "bridge_terminal_input").length, 1);
-  assert.equal(new TextDecoder().decode(Uint8Array.from(f.received.at(-1)!.bytes)), "new tail", "late old snapshots cannot paint after rebind");
+  assert.equal(new TextDecoder().decode(Uint8Array.from(f.received[f.received.length - 1]!.bytes)), "new tail", "late old snapshots cannot paint after rebind");
   await f.transport.workspace("first");
   await f.transport.write("first", id, "new explicit input");
   f.release();
