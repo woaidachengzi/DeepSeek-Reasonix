@@ -65,11 +65,13 @@ try {
   await settle();
   const facts=await page.evaluate(()=>{
    const svg=document.querySelector('.mermaid-diagram svg[aria-roledescription=xychart]');
+   const preview=svg.parentElement.getBoundingClientRect();
    const labels=[...svg.querySelectorAll('.bottom-axis > .label > text')].filter(el=>el.getAttribute("visibility")!=="hidden").map(el=>el.getBoundingClientRect()).sort((a,b)=>a.left-b.left);
-   return {grids:svg.querySelectorAll('.mermaid-xy-grid').length,overlap:labels.some((box,i)=>i>0&&box.left<labels[i-1].right-0.5),visible:labels.length,overflow:document.documentElement.scrollWidth>innerWidth+1,title:svg.querySelector('.chart-title > text')?.textContent,compressed:svg.querySelector('.chart-title > text')?.hasAttribute("textLength"),overlay:!!document.querySelector('vite-error-overlay')};
+   return {clipped:labels.some(box=>box.top<preview.top-1||box.bottom>preview.bottom+1||box.left<preview.left-1||box.right>preview.right+1),grids:svg.querySelectorAll('.mermaid-xy-grid').length,overlap:labels.some((box,i)=>i>0&&box.left<labels[i-1].right-0.5),visible:labels.length,overflow:document.documentElement.scrollWidth>innerWidth+1,title:svg.querySelector('.chart-title > text')?.textContent,compressed:svg.querySelector('.chart-title > text')?.hasAttribute("textLength"),overlay:!!document.querySelector('vite-error-overlay')};
   });
   if(!facts.grids) console.log("SVG structure:",await page.locator(".mermaid-diagram svg[aria-roledescription=xychart]").evaluate(el=>el.outerHTML.slice(0,7000)));
   assert.equal(facts.grids,1,`${label}: repeated decoration has one grid`);
+  assert(!facts.clipped,`${label}: labels clipped by preview bounds`);
   assert(!facts.overlap,`${label}: visible labels overlap`);
   assert(facts.visible>0,`${label}: labels remain usable`);
   assert(!facts.compressed,`${label}: title glyphs preserve proportions`);

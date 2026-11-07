@@ -110,9 +110,9 @@ export function prepareMermaidXYChart(svg: SVGSVGElement, dark: boolean): (() =>
   const labels = Array.from(axis.querySelectorAll<SVGTextElement>(":scope > .label > text"));
   const ticks = axis.querySelectorAll(":scope > .ticks > path");
   if (labels.length < 2) return;
-  svg.removeAttribute("data-reasonix-xy-ready");
   insetEdgeLabel(labels[0], svg.viewBox.baseVal);
   insetEdgeLabel(labels[labels.length - 1], svg.viewBox.baseVal);
+  svg.removeAttribute("data-reasonix-xy-ready");
 
   return () => {
     const frame = svg.getBoundingClientRect();

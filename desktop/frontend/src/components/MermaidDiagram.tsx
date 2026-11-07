@@ -447,6 +447,8 @@ const MermaidDiagram = memo(function MermaidDiagram({ definition }: MermaidDiagr
             resizeObserver.observe(container);
           }
         } catch {
+          // Decoration or pan/zoom failure leaves the native drawing usable.
+          svg.setAttribute("data-reasonix-xy-ready", "true");
           instance = null;
           panZoomRef.current = null;
         }
