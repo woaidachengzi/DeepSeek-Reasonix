@@ -19,7 +19,7 @@
     "lint:hooks": "eslint \"src/**/*.{ts,tsx}\"",
     "test:todo-visibility": "node scripts/test-todo-visibility.mjs && tsx src/__tests__/todo-panel-lifecycle.test.tsx",
     "typecheck": "tsc --noEmit",
-    "test:external-links": "node --import tsx src/__tests__/mermaid-native-links.test.tsx && node --import tsx src/__tests__/search-sources-native-actions.test.tsx && node --import tsx src/__tests__/rich-link-context-menu.test.tsx && node --import tsx src/__tests__/local-path-click-e2e.test.tsx && node --import tsx src/__tests__/native-local-path-actions.test.tsx && node --import tsx src/__tests__/external-opener.test.tsx && node --import tsx src/__tests__/external-opener-preference-sync.test.tsx",
+    "test:external-links": "node --import tsx src/__tests__/local-image-links.test.tsx && node --import tsx src/__tests__/mermaid-native-links.test.tsx && node --import tsx src/__tests__/search-sources-native-actions.test.tsx && node --import tsx src/__tests__/rich-link-context-menu.test.tsx && node --import tsx src/__tests__/local-path-click-e2e.test.tsx && node --import tsx src/__tests__/native-local-path-actions.test.tsx && node --import tsx src/__tests__/external-opener.test.tsx && node --import tsx src/__tests__/external-opener-preference-sync.test.tsx",
     "test:clipboard": "node --import tsx src/__tests__/clipboard.test.tsx",
     "test:terminal": "tsx src/__tests__/terminal-transport.test.ts && tsx src/__tests__/native-terminal-bindings.test.ts && tsx src/__tests__/terminal-events.test.ts && tsx src/__tests__/terminal-store.test.ts && tsx src/__tests__/terminal-output.test.ts && tsx src/__tests__/terminal-theme.test.ts && tsx src/__tests__/terminal-selection.test.ts && tsx src/__tests__/workspace-layout.test.ts",
     "test:usage-stats": "tsx src/__tests__/usage-stats-format.test.ts && tsx src/__tests__/usage-stats-panel.test.tsx",
@@ -52,7 +52,8 @@
     "test:remote-subscription": "node --import tsx src/__tests__/remote-session-subscription.test.ts && node --import tsx src/__tests__/native-remote-session-subscription-bindings.test.ts && node --import tsx src/__tests__/remote-session-snapshot.test.ts && node --import tsx src/__tests__/remote-conversation-projection.test.ts",
     "test:typecheck": "tsc --noEmit -p tsconfig.test.json",
     "test:isolated-worktree": "tsx src/__tests__/isolated-worktree.test.ts",
-    "test:tauri-build-contract": "node scripts/tauri-build-contract.test.mjs && node --test scripts/tauri-build-config.test.mjs && node scripts/tauri-linux-build.test.mjs",
+    "test:build-storage": "node --test ../scripts/build-storage.test.mjs scripts/archive-sourcemaps.test.mjs scripts/build-receipt.test.mjs",
+    "test:tauri-build-contract": "pnpm test:build-storage && node scripts/tauri-build-contract.test.mjs && node --test scripts/tauri-build-config.test.mjs && node scripts/tauri-linux-build.test.mjs",
     "test:tauri-theme-catalog": "node --experimental-vm-modules scripts/tauri-theme-catalog-build.test.mjs",
     "test:updater": "tsx src/__tests__/updater-shared-state.test.tsx",
     "test:window-state": "tsx src/__tests__/window-state-ordering.test.ts",
@@ -65,7 +66,9 @@
     "test:tauri-composer-controls": "node --import tsx src/__tests__/tauri-composer-controls.test.tsx && node --import tsx src/__tests__/tauri-composer-effort.test.tsx",
     "test:tauri-parallel-sessions": "node --import ./scripts/svg-stub-register.mjs --import ./scripts/css-stub-register.mjs --import ./scripts/tauri-bridge-stub-register.mjs --import tsx src/__tests__/tauri-parallel-sessions.test.tsx",
     "test:tauri-parallel-browser": "node bench/tauri-parallel-sessions.mjs",
-    "test:tauri-voice": "node --import tsx src/__tests__/tauri-voice-library.test.tsx && node --import tsx src/__tests__/tauri-voice-input.test.tsx && node --import tsx src/__tests__/tauri-voice-conversation.test.tsx && node --import tsx src/__tests__/tauri-voice-preview.test.tsx && node --import tsx src/__tests__/tauri-speech-settings.test.tsx && node --import tsx src/__tests__/continuous-voice.test.ts && node --import tsx src/__tests__/tauri-voice-keyboard.test.tsx && node --import tsx src/__tests__/tauri-selection-speech.test.tsx && node --import tsx src/__tests__/voice-capture-meter.test.ts && node --import ./scripts/svg-stub-register.mjs --import ./scripts/css-stub-register.mjs --import ./scripts/tauri-bridge-stub-register.mjs --import tsx src/__tests__/tauri-voice-composer.test.tsx"
+    "test:tauri-voice": "node --import tsx src/__tests__/tauri-voice-library.test.tsx && node --import tsx src/__tests__/tauri-voice-input.test.tsx && node --import tsx src/__tests__/tauri-voice-conversation.test.tsx && node --import tsx src/__tests__/tauri-voice-preview.test.tsx && node --import tsx src/__tests__/tauri-speech-settings.test.tsx && node --import tsx src/__tests__/continuous-voice.test.ts && node --import tsx src/__tests__/tauri-voice-keyboard.test.tsx && node --import tsx src/__tests__/tauri-selection-speech.test.tsx && node --import tsx src/__tests__/voice-capture-meter.test.ts && node --import ./scripts/svg-stub-register.mjs --import ./scripts/css-stub-register.mjs --import ./scripts/tauri-bridge-stub-register.mjs --import tsx src/__tests__/tauri-voice-composer.test.tsx",
+    "test:delivery-hardening": "node scripts/run-delivery-hardening.mjs",
+    "test:delivery-browser": "node bench/delivery-hardening.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "1.7.5",

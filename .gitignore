@@ -29,7 +29,7 @@ mem.prof
 /desktop/desktop
 /desktop/frontend/dist/*
 !/desktop/frontend/dist/.gitkeep
-/desktop/frontend/sourcemaps/
+/desktop/frontend/sourcemaps
 /desktop/frontend/wailsjs/
 /desktop/frontend/package.json.md5
 
@@ -71,9 +71,10 @@ Thumbs.db
 benchmarks/context-maintenance-e2e/run/
 
 # Local scratch
+.build-cache.noindex/
 temp/
 /desktop/cua-source/
-/desktop/cua-runtime/target/
+/desktop/cua-runtime/target
 /desktop/cua-runtime/generated-notices/
 /desktop/cua-runtime/scripts/__pycache__/
 /desktop/qa/computeruse/__pycache__/

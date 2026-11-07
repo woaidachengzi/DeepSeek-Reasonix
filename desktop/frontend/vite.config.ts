@@ -2,9 +2,10 @@ import { createRequire } from "node:module";
 import { defineConfig, searchForWorkspaceRoot, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import { execSync } from "node:child_process";
-import { mkdir, readdir, rename, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { archiveSourcemaps } from "./scripts/archive-sourcemaps.mjs";
 
 const devPort = Number(process.env.REASONIX_DESKTOP_VITE_PORT || "5173");
 const configDir = dirname(fileURLToPath(import.meta.url));
@@ -24,6 +25,16 @@ function buildChannel(): string {
   return process.env.REASONIX_CHANNEL || "stable";
 }
 
+function buildDirty(): boolean {
+  const explicit = process.env.REASONIX_PREVIEW_DIRTY;
+  if (explicit === "0" || explicit === "1") return explicit === "1";
+  try {
+    return execSync("git status --porcelain --untracked-files=normal", { cwd: configDir }).toString().trim() !== "";
+  } catch {
+    return true;
+  }
+}
+
 // On macOS ≤ 12 (Safari 15 WebKit) a crossorigin module/stylesheet fetched over the
 // wails:// scheme is CORS-blocked (no Access-Control-Allow-Origin from the handler),
 // so the bundle never loads and the window paints blank; newer WebKit tolerates it.
@@ -35,38 +46,17 @@ function stripCrossorigin(): Plugin {
   };
 }
 
-function archiveHiddenSourcemaps(commit: string): Plugin {
-  async function collectMapFiles(dir: string): Promise<string[]> {
-    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
-    const files: string[] = [];
-    for (const entry of entries) {
-      const p = resolve(dir, entry.name);
-      if (entry.isDirectory()) files.push(...(await collectMapFiles(p)));
-      else if (entry.isFile() && entry.name.endsWith(".map")) files.push(p);
-    }
-    return files;
-  }
-
+function archiveHiddenSourcemaps(commit: string, channel: string, dirty: boolean): Plugin {
   return {
     name: "archive-hidden-sourcemaps",
     apply: "build",
-    closeBundle: async () => {
-      const distDir = resolve(configDir, "dist");
-      const maps = await collectMapFiles(distDir);
-      if (!maps.length) return;
-
-      const archiveDir = resolve(configDir, "sourcemaps", commit);
-      await mkdir(archiveDir, { recursive: true });
-      await Promise.all(
-        maps.map(async (mapPath) => {
-          const rel = mapPath.slice(distDir.length + 1).replace(/[\\/]+/g, "__");
-          await rename(mapPath, resolve(archiveDir, rel));
-        }),
-      );
-      await writeFile(
-        resolve(archiveDir, "manifest.json"),
-        JSON.stringify({ commit, channel: buildChannel(), archivedAt: new Date().toISOString() }, null, 2) + "\n",
-      );
+    async closeBundle() {
+      const result = await archiveSourcemaps({
+        distDir: resolve(configDir, "dist"), archiveRoot: resolve(configDir, "sourcemaps"),
+        commit, channel, dirty,
+      });
+      for (const warning of result.warnings) this.warn(warning);
+      if (result.timings) console.log(`Sourcemaps: ${result.files.length} files; copy/sync ${result.timings.copyAndSyncMs.toFixed(0)}ms, publish/cleanup ${result.timings.publishAndCleanupMs.toFixed(0)}ms, retention ${result.timings.retentionMs.toFixed(0)}ms; total ${result.timings.totalMs.toFixed(0)}ms`);
     },
   };
 }
@@ -88,6 +78,8 @@ function keepDistPlaceholder(): Plugin {
 
 const commit = buildCommit();
 const channel = buildChannel();
+// Capture before Vite empties dist, including its tracked .gitkeep placeholder.
+const dirty = buildDirty();
 
 const nodeModulePath = String.raw`[\\/]node_modules[\\/](?:\.pnpm[\\/][^\\/]+[\\/]node_modules[\\/])?`;
 const vendorReact = new RegExp(`${nodeModulePath}(?:react|react-dom)(?:[\\/]|$)`);
@@ -105,7 +97,7 @@ export default defineConfig({
   css: {
     lightningcss: { errorRecovery: true },
   },
-  plugins: [react(), stripCrossorigin(), archiveHiddenSourcemaps(commit), keepDistPlaceholder()],
+  plugins: [react(), stripCrossorigin(), archiveHiddenSourcemaps(commit, channel, dirty), keepDistPlaceholder()],
   base: "./",
   define: { __BUILD_COMMIT__: JSON.stringify(commit), __BUILD_CHANNEL__: JSON.stringify(channel) },
   resolve: {

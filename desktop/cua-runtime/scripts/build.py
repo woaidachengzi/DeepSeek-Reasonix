@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -235,9 +236,12 @@ def main():
     prepare(args.source.resolve() if args.source else None)
     # --locked retains apple-metal 0.6.0, matching the pinned upstream lock;
     # newer versions need APIs missing from the supported Command Line Tools SDK.
-    run(['cargo', 'build', '--manifest-path', RUNTIME / 'Cargo.toml', '--target-dir', RUNTIME / 'target', '--release', '--locked'])
+    target_dir = Path(os.environ.get('REASONIX_CUA_TARGET_DIR', RUNTIME / 'target'))
+    if not target_dir.is_absolute():
+        raise RuntimeError('REASONIX_CUA_TARGET_DIR must be absolute')
+    run(['cargo', 'build', '--manifest-path', RUNTIME / 'Cargo.toml', '--target-dir', target_dir, '--release', '--locked'])
     notices(target)
-    binary = RUNTIME / 'target/release/reasonix-cua-runtime'
+    binary = target_dir / 'release/reasonix-cua-runtime'
     destination = ROOT / f'desktop/tauri/binaries/reasonix-cua-runtime-{target}'
     destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(binary, destination)
