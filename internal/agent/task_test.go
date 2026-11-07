@@ -90,17 +90,37 @@ func TestTaskToolInjectsWorkspaceContextIntoSubagentPrompt(t *testing.T) {
 	}
 }
 
-func TestTaskToolCancelDuringStuckProviderReturnsPromptly(t *testing.T) {
-	task := newTestTaskTool(t, stuckStreamProvider{}, tool.NewRegistry(), "sys", "", "", nil)
+type startedStuckStreamProvider struct {
+	stuckStreamProvider
+	entered chan struct{}
+}
 
-	ctx, cancel := context.WithCancel(testTaskContext())
+func (p startedStuckStreamProvider) Stream(ctx context.Context, request provider.Request) (<-chan provider.Chunk, error) {
+	close(p.entered)
+	return p.stuckStreamProvider.Stream(ctx, request)
+}
+
+func TestTaskToolCancelDuringStuckProviderReturnsPromptly(t *testing.T) {
+	// The 500 ms assertion guards provider cancellation, independent of disk
+	// fsync latency. Persistent cancellation is verified separately below.
+	started := make(chan struct{})
+	task := newTestTaskTool(t, startedStuckStreamProvider{entered: started}, tool.NewRegistry(), "sys", "", "", nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
 		_, err := task.Execute(ctx, []byte(`{"prompt":"wait on stuck provider"}`))
 		done <- err
 	}()
 
-	time.Sleep(50 * time.Millisecond)
+	// Do not charge transcript creation/fsync or provider startup to the
+	// cancellation deadline. Cancel only once the fixture is actually stuck.
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("fixture provider did not start")
+	}
 	cancel()
 
 	select {
@@ -113,6 +133,44 @@ func TestTaskToolCancelDuringStuckProviderReturnsPromptly(t *testing.T) {
 		}
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("TaskTool.Execute did not return promptly after cancellation")
+	}
+}
+
+func TestTaskToolCancellationPersistsOutcomeBeforeReturning(t *testing.T) {
+	started := make(chan struct{})
+	task := newTestTaskTool(t, startedStuckStreamProvider{entered: started}, tool.NewRegistry(), "sys", "", "", nil)
+	ctx, cancel := context.WithCancel(testTaskContext())
+	defer cancel()
+	type result struct {
+		output string
+		err    error
+	}
+	done := make(chan result, 1)
+	go func() {
+		out, err := task.Execute(ctx, []byte(`{"prompt":"wait on stuck provider"}`))
+		done <- result{out, err}
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("provider did not start")
+	}
+	cancel()
+	select {
+	case r := <-done:
+		if !errors.Is(r.err, context.Canceled) {
+			t.Fatalf("cancellation lost: %v", r.err)
+		}
+		ref := subagentRefFromOutput(t, r.output)
+		meta, err := task.transcripts.LoadMeta(ref)
+		if err != nil || meta.Status != SubagentInterrupted || meta.Outcome != string(SubagentOutcomeCancelled) {
+			t.Fatalf("cancelled outcome was not durable before return: %+v %v", meta, err)
+		}
+		if _, err := LoadSession(task.transcripts.sessionPath(ref)); err != nil {
+			t.Fatalf("cancelled transcript unavailable: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("cancelled outcome did not persist")
 	}
 }
 
