@@ -65,6 +65,128 @@ pub fn fd(fd: RawFd, events: i16) -> libc::pollfd {
     }
 }
 
+// Exit readiness never reaps the child. Each caller owns its wait and can
+// still signal the shell's group before releasing the group leader's PID.
+pub(crate) struct ChildExit {
+    event: Option<OwnedFd>,
+    retry: Duration,
+}
+
+impl ChildExit {
+    pub(crate) fn watch(pid: libc::pid_t) -> Self {
+        Self {
+            event: child_exit_fd(pid).ok(),
+            retry: Duration::from_millis(5),
+        }
+    }
+
+    pub(crate) fn wait(&mut self, deadline: Instant) {
+        // Recheck the actual child status even if a late registration missed
+        // the exit edge or the kernel does not provide an exit descriptor.
+        let check_at = deadline.min(Instant::now() + self.retry);
+        if let Some(fd) = &self.event {
+            loop {
+                let remaining = check_at.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return;
+                }
+                match wait_exit_event(fd.as_raw_fd(), remaining) {
+                    Ok(true) => {
+                        self.event.take();
+                        // Darwin may post NOTE_EXIT just before wait can reap.
+                        self.retry = Duration::from_micros(250);
+                        return;
+                    }
+                    Ok(false) => return,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        self.event.take();
+                        break;
+                    }
+                }
+            }
+        }
+        std::thread::sleep(check_at.saturating_duration_since(Instant::now()));
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn child_exit_fd(pid: libc::pid_t) -> io::Result<OwnedFd> {
+    // SAFETY: kqueue takes no arguments and returns a new descriptor.
+    let queue = unsafe { libc::kqueue() };
+    if queue < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the successful kqueue call gave this code sole ownership.
+    let queue = unsafe { OwnedFd::from_raw_fd(queue) };
+    cloexec(queue.as_raw_fd())?;
+    let change = libc::kevent {
+        ident: pid as libc::uintptr_t,
+        filter: libc::EVFILT_PROC,
+        flags: libc::EV_ADD | libc::EV_ONESHOT,
+        fflags: libc::NOTE_EXIT,
+        data: 0,
+        udata: ptr::null_mut(),
+    };
+    // SAFETY: change describes one registration. No events are read here.
+    let result = unsafe {
+        libc::kevent(
+            queue.as_raw_fd(),
+            &change,
+            1,
+            ptr::null_mut(),
+            0,
+            ptr::null(),
+        )
+    };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(queue)
+}
+
+#[cfg(target_os = "linux")]
+fn child_exit_fd(pid: libc::pid_t) -> io::Result<OwnedFd> {
+    // SAFETY: pidfd_open takes a PID and flags and returns a CLOEXEC descriptor.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the successful syscall gave this code sole ownership.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn child_exit_fd(_pid: libc::pid_t) -> io::Result<OwnedFd> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn wait_exit_event(process: RawFd, remaining: Duration) -> io::Result<bool> {
+    let timeout = libc::timespec {
+        tv_sec: remaining.as_secs() as libc::time_t,
+        tv_nsec: remaining.subsec_nanos().into(),
+    };
+    #[cfg(target_os = "macos")]
+    // SAFETY: kevent writes at most one event and reads an initialized timeout.
+    let result = unsafe {
+        let mut event = std::mem::MaybeUninit::<libc::kevent>::uninit();
+        libc::kevent(process, ptr::null(), 0, event.as_mut_ptr(), 1, &timeout)
+    };
+    #[cfg(target_os = "linux")]
+    // SAFETY: ppoll receives one writable descriptor and a valid timeout.
+    let result = unsafe { libc::ppoll(&mut fd(process, libc::POLLIN), 1, &timeout, ptr::null()) };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(result != 0)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn wait_exit_event(_process: RawFd, _remaining: Duration) -> io::Result<bool> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 pub fn resize(master: RawFd, size: &libc::winsize) -> bool {
     // SAFETY: TIOCSWINSZ reads the initialized winsize for the call.
     unsafe { libc::ioctl(master, libc::TIOCSWINSZ, size) == 0 }
@@ -252,6 +374,7 @@ impl Child {
 
     pub fn stop_and_reap(&mut self) -> io::Result<i32> {
         debug_assert!(self.pid > 0);
+        let mut exit = ChildExit::watch(self.pid);
         // The child may still be between fork and setsid. Signal it directly
         // too, and signal the group again before reaping an observed exit.
         unsafe {
@@ -270,7 +393,7 @@ impl Child {
             if Instant::now() >= deadline {
                 return Err(io::Error::other("terminal shell did not exit"));
             }
-            std::thread::sleep(Duration::from_millis(5));
+            exit.wait(deadline);
         }
     }
 }

@@ -287,11 +287,12 @@ fn poll(fd: RawFd, events: i16) -> io::Result<()> {
 }
 
 fn monitor(mut child: ChildGuard, reports: OwnedFd, state: &State) {
+    let exit = unix::ChildExit::watch(child.0.id() as libc::pid_t);
     let receipt = receive_reports(reports.as_raw_fd(), state);
     state.stop();
     drop(reports);
     let deadline = state.stop_deadline().expect("worker shutdown requested");
-    let exited = wait_for_child(&mut child.0, deadline);
+    let exited = wait_for_child(&mut child.0, exit, deadline);
     let mut status = lock(&state.status);
     status.exit = Some(if exited {
         receipt.map_err(|_| ())
@@ -301,11 +302,11 @@ fn monitor(mut child: ChildGuard, reports: OwnedFd, state: &State) {
     state.changed.notify_all();
 }
 
-fn wait_for_child(child: &mut Child, deadline: Instant) -> bool {
+fn wait_for_child(child: &mut Child, mut exit: unix::ChildExit, deadline: Instant) -> bool {
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return status.success(),
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+            Ok(None) if Instant::now() < deadline => exit.wait(deadline),
             _ => {
                 // If the worker did not acknowledge a graceful stop, signal
                 // only the exact exec child. Its shell PID is never trusted
