@@ -1,8 +1,10 @@
 # Reasonix Tauri host
 
-## 当前状态（2026-10-26）
+## 当前状态（2026-11-07）
 
-当前总览见[中文 README](../../README.zh-CN.md)和 [English README](../../README.md)。普通 macOS 接管配置为 **0.1.58**，macOS Cua 接管配置为 **0.1.61**，GNU/Linux Cua Preview 配置为 **0.1.62**；默认隔离 Preview 配置仍为 **0.1.0**。各配置分别管理应用身份、资料模式和附带引擎，不是同一个跨平台发布序列。
+当前总览见[中文 README](../../README.zh-CN.md)和 [English README](../../README.md)。普通 macOS 接管配置为 **0.1.58**，macOS Cua 接管配置为 **0.1.81**，GNU/Linux Cua Preview 配置为 **0.1.80**；默认隔离 Preview 配置仍为 **0.1.0**。各配置分别管理应用身份、资料模式和附带引擎，不是同一个跨平台发布序列。
+
+本批图表交付、请求诊断、构建记录和回归范围见 [P0–P2 收尾记录](../../docs/tauri/P0_P2_HARDENING.md)。配置版本与下方保留原日期的历史验收分别记录。
 
 已接入多会话并行、运行中引导、消息级分叉、固定上下文文件、并排工作区、独立语音识别与语音对话、克隆音色库，以及应用／窗口范围的电脑控制。Cua 版额外提供任务独立 worker 和 Chromium DOM 操作；普通包不会因源码存在这些能力而自动成为 Cua 包。
 

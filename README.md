@@ -12,16 +12,18 @@ Independently maintained by [woaidachengzi](https://github.com/woaidachengzi), b
 
 Repository: [woaidachengzi/DeepSeek-Reasonix](https://github.com/woaidachengzi/DeepSeek-Reasonix) · Development branch: `experiment/tauri`
 
+Current configuration versions do not extend the historical acceptance results below. See [P0–P2 hardening](./docs/tauri/P0_P2_HARDENING.md) for build storage, chart delivery, request diagnostics and validation scope.
+
 ## Current status
 
-Updated **2026-10-26**. Versions belong to separate build configurations, not one universal release number.
+Updated **2026-11-07**. Versions belong to separate build configurations, not one universal release number.
 
 | Build | Configuration version | Profile and scope |
 | --- | --- | --- |
 | Isolated Tauri Preview | `0.1.0` | Separate managed profile for development and migration evaluation |
 | macOS original-profile edition | `0.1.58` | Prepared original `~/.reasonix` profile; native macOS computer-control engine |
-| macOS Cua edition | `0.1.61` | Same takeover application identity and prepared profile; bundles the Cua Rust runtime; macOS 14+ |
-| GNU/Linux Cua Preview | `0.1.62` | Preview identity; ARM64 Ubuntu package and scoped acceptance recorded below |
+| macOS Cua edition | `0.1.81` | Same takeover application identity and prepared profile; bundles the Cua Rust runtime; macOS 14+ |
+| GNU/Linux Cua Preview | `0.1.80` | Preview identity; ARM64 Ubuntu package and scoped acceptance recorded below |
 
 Sources: [Preview](./desktop/tauri/tauri.conf.json), [takeover](./desktop/tauri/tauri.takeover.conf.json), [macOS Cua](./desktop/tauri/tauri.cua.conf.json), [Linux Cua](./desktop/tauri/tauri.cua.linux.conf.json). Check **Runtime status → Build and version details** for the app actually running. Source support alone does not switch an ordinary installation to Cua.
 

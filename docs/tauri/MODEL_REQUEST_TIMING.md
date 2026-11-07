@@ -1,5 +1,27 @@
 # Diagnose model request latency
 
+## Desktop panel
+
+In builds containing the 2026-11-07 hardening changes, open the conversation,
+then **Settings → Diagnostics → Model request diagnostics → Refresh request
+records**. The panel displays the latest 256 numeric phase samples from that
+conversation's live controller, including tool execution durations. It does not
+read conversation history, poll automatically, or send records elsewhere.
+Controller replacement, model rebuild and service restart clear these samples.
+Missing measurements are unknown, never zero. A controller shared by planner
+and executor records both; round and request identities distinguish requests.
+
+`request_bytes` on each HTTP attempt is the serialized request body's known
+`Content-Length`, including inline image data. It is not a token estimate or
+the number of bytes sent over TLS. An unknown body length remains absent.
+The table preserves attempt numbers and HTTP statuses, including 413, rather
+than merging retries. Network-to-headers and headers-to-first-output durations
+do not identify upstream queueing or model inference independently. Published
+output is the Agent sink boundary, not WebView paint. Do not sum overlapping
+phase durations. AI diagnostic exports also include the bounded timing rows.
+
+The environment-file workflow below still works alongside the panel.
+
 The optional model timing trace separates request preparation from HTTP
 transport and the wait for meaningful model output. It supports the native
 OpenAI-compatible, Anthropic and Responses adapters. It does not change

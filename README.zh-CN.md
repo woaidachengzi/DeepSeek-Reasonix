@@ -14,16 +14,18 @@
 
 ## 当前进度
 
-更新于 **2026-10-26**。下列版本属于不同构建配置，不是所有平台共用的一个发布版本号。
+更新于 **2026-11-07**。下列版本属于不同构建配置，不是所有平台共用的一个发布版本号。
 
 | 构建方式 | 配置版本 | 资料模式与范围 |
 | --- | --- | --- |
 | 隔离 Tauri Preview | `0.1.0` | 独立托管资料目录，用于开发与迁移验证 |
 | macOS 原资料接管版 | `0.1.58` | 使用已准备的原 `~/.reasonix`；包含原生 macOS 电脑控制引擎 |
-| macOS Cua 版 | `0.1.61` | 沿用接管应用身份和已准备的原资料；额外打包 Cua Rust runtime；需要 macOS 14+ |
-| GNU/Linux Cua Preview | `0.1.62` | 使用 Preview 身份；已记录 ARM64 Ubuntu 安装包与限定范围验收 |
+| macOS Cua 版 | `0.1.81` | 沿用接管应用身份和已准备的原资料；额外打包 Cua Rust runtime；需要 macOS 14+ |
+| GNU/Linux Cua Preview | `0.1.80` | 使用 Preview 身份；已记录 ARM64 Ubuntu 安装包与限定范围验收 |
 
 版本来源：[Preview](./desktop/tauri/tauri.conf.json)、[接管版](./desktop/tauri/tauri.takeover.conf.json)、[macOS Cua](./desktop/tauri/tauri.cua.conf.json)、[Linux Cua](./desktop/tauri/tauri.cua.linux.conf.json)。实际运行版本请看 **运行状态 → 构建与版本详情**。源码中包含 Cua 集成，不代表已安装的普通包会自动切换引擎。
+
+当前配置版本不等同于下文历史验收版本。构建存储、图表交付、请求诊断与本批回归范围见 [P0–P2 收尾记录](./docs/tauri/P0_P2_HARDENING.md)。
 
 ## 已接入的功能
 
