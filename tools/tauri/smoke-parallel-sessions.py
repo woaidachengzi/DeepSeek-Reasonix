@@ -49,7 +49,7 @@ def main():
     if package.matching_package_is_running("io.reasonix.desktop.preview"):
         raise RuntimeError("Preview is already running; private acceptance must not attach to it")
     subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], check=True)
-    with tempfile.TemporaryDirectory(prefix="reasonix-parallel-native-", dir="/private/tmp") as tmp:
+    with tempfile.TemporaryDirectory(prefix="reasonix-parallel-native-") as tmp:
         root = Path(tmp)
         root.chmod(0o700)
         home, core, temporary = root / "home", root / "core", root / "tmp"

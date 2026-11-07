@@ -27,7 +27,7 @@ const entry = `
  import "/src/tauri/tauriChatWorkspace.css";
  localStorage.setItem("reasonix-lang","en");
  const api = async () => [{stage:"http_attempt",round:12,request:23,http_attempt:1,elapsed_us:125000,request_bytes:12345,status:413},{stage:"first_output",round:12,request:24,http_attempt:2,elapsed_us:25000}];
- function App(){const [dark,setDark]=useState(false); return <LocaleProvider><main style={{maxWidth:1000,margin:"0 auto",padding:16}}><h1>Delivery hardening QA</h1><button onClick={()=>{document.documentElement.setAttribute("data-theme",dark?"light":"dark");setDark(!dark);}}>Toggle theme</button><div className="chat-pane" style={{height:430}}><MermaidDiagram definition={${JSON.stringify(definition)}} /></div><TauriModelTimingSettings sessionId="fixture" api={api}/></main></LocaleProvider>}
+ function App(){const [dark,setDark]=useState(false); return <LocaleProvider><main style={{maxWidth:1000,margin:"0 auto",padding:16}}><h1>Delivery hardening QA</h1><button onClick={()=>{document.documentElement.setAttribute("data-theme",dark?"light":"dark");setDark(!dark);}}>Toggle theme</button><div className="chat-pane" style={{height:540}}><div style={{flex:1,minHeight:0,overflow:"auto"}}><MermaidDiagram definition={${JSON.stringify(definition)}} /></div></div><TauriModelTimingSettings sessionId="fixture" api={api}/></main></LocaleProvider>}
  window.repeatDecoration = () => { const svg=document.querySelector(".mermaid-diagram svg[aria-roledescription=xychart]"); prepareMermaidXYChart(svg,document.documentElement.getAttribute("data-theme")==="dark")?.(); };
  createRoot(document.getElementById("root")).render(<App/>);
 `;
@@ -66,8 +66,9 @@ try {
   const facts=await page.evaluate(()=>{
    const svg=document.querySelector('.mermaid-diagram svg[aria-roledescription=xychart]');
    const preview=svg.parentElement.getBoundingClientRect();
+   const card=svg.closest(".mermaid-diagram").getBoundingClientRect();
    const labels=[...svg.querySelectorAll('.bottom-axis > .label > text')].filter(el=>el.getAttribute("visibility")!=="hidden").map(el=>el.getBoundingClientRect()).sort((a,b)=>a.left-b.left);
-   return {clipped:labels.some(box=>box.top<preview.top-1||box.bottom>preview.bottom+1||box.left<preview.left-1||box.right>preview.right+1),grids:svg.querySelectorAll('.mermaid-xy-grid').length,overlap:labels.some((box,i)=>i>0&&box.left<labels[i-1].right-0.5),visible:labels.length,overflow:document.documentElement.scrollWidth>innerWidth+1,title:svg.querySelector('.chart-title > text')?.textContent,compressed:svg.querySelector('.chart-title > text')?.hasAttribute("textLength"),overlay:!!document.querySelector('vite-error-overlay')};
+   return {clipped:labels.some(box=>box.top<preview.top-1||box.bottom>Math.min(preview.bottom,card.bottom)+1||box.left<preview.left-1||box.right>preview.right+1),grids:svg.querySelectorAll('.mermaid-xy-grid').length,overlap:labels.some((box,i)=>i>0&&box.left<labels[i-1].right-0.5),visible:labels.length,overflow:document.documentElement.scrollWidth>innerWidth+1,title:svg.querySelector('.chart-title > text')?.textContent,compressed:svg.querySelector('.chart-title > text')?.hasAttribute("textLength"),overlay:!!document.querySelector('vite-error-overlay')};
   });
   if(!facts.grids) console.log("SVG structure:",await page.locator(".mermaid-diagram svg[aria-roledescription=xychart]").evaluate(el=>el.outerHTML.slice(0,7000)));
   assert.equal(facts.grids,1,`${label}: repeated decoration has one grid`);
@@ -89,6 +90,7 @@ try {
    await page.getByRole("button",{name:"Zoom out",exact:true}).click({clickCount:3});
    await verify(`${width}/${theme}/zoom-out`);
    await page.getByRole("button",{name:"Reset zoom",exact:true}).click();
+   await verify(`${width}/${theme}/reset`);
    await page.screenshot({path:path.join(output,`chart-timing-${width}-${theme}.png`),fullPage:true});
    if(theme==="dark") await page.getByRole("button",{name:"Toggle theme"}).click();
   }
