@@ -52,7 +52,7 @@ export function TauriStorageSettings({ workspaceRoot, defaultWorkspace = "", onC
     let current = true;
     setDefaultWorkspaceAvailable(null);
     if (defaultWorkspace) void tauriWorkspaceRootsAvailability([defaultWorkspace]).then(
-      result => { if (current) setDefaultWorkspaceAvailable(result[0] ?? null); },
+      ([status]) => { if (current) setDefaultWorkspaceAvailable(status === "available" ? true : status === "missing" || status === "invalid" ? false : null); },
       () => { if (current) setDefaultWorkspaceAvailable(null); },
     );
     return () => { current = false; };

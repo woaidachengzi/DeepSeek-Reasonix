@@ -15,7 +15,7 @@ Object.defineProperty(navigator, "clipboard", { configurable: true, value: { wri
     if (failLoad) throw new Error("storage load failed");
     return { protocolVersion: 1, profilePath: "/private/profile", statePath: "/private/state", cachePath: "/private/cache", extensionsPath: "/private/extensions" };
   }
-  if (command === "workspace_roots_availability") return [true];
+  if (command === "workspace_roots_availability") return ["available"];
   assert.equal(command, "plugin:clipboard-manager|write_text");
   writes++;
   if (denied) throw new Error("native refusal private detail");

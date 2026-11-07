@@ -318,6 +318,8 @@ export const zh: Record<DictKey, string> = {
   "scope.project": "项目 · {name}",
 
   // 工作区面板
+  "workspace.projectFolderMissingBadge": "目录不存在",
+  "workspace.projectFolderInvalid": "项目路径不是目录：{path}。请选择现有目录。",
   "workspace.title": "工作区",
   "workspace.open": "打开工作区面板",
   "workspace.close": "关闭工作区面板",

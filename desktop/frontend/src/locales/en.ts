@@ -317,6 +317,8 @@ export const en = {
   "scope.project": "Project · {name}",
 
   // workspace panel
+  "workspace.projectFolderMissingBadge": "Folder missing",
+  "workspace.projectFolderInvalid": "The project path is not a directory: {path}. Choose an existing folder.",
   "workspace.title": "Workspace",
   "workspace.open": "Open workspace panel",
   "workspace.close": "Close workspace panel",

@@ -347,6 +347,39 @@ await act(async () => { root.render(React.createElement(TauriSessionApp)); await
 assert.equal(removeEmptyProject(), null, "removed empty projects do not return after reload");
 await act(async () => { root.unmount(); });
 
+const missingProjectFixture = globalThis as typeof globalThis & {
+  __savedProjectFolders: unknown[];
+  __missingWorkspaceRoots: string[];
+};
+missingProjectFixture.__savedProjectFolders = [{ root: "/work/gone", title: "Gone folder" }];
+missingProjectFixture.__missingWorkspaceRoots = ["/work/gone", "/work/kept"];
+root = createRoot(document.getElementById("root")!);
+await act(async () => { root.render(React.createElement(TauriSessionApp)); await new Promise(resolve => setTimeout(resolve, 0)); });
+const missingProject = () => document.querySelector<HTMLButtonElement>('[aria-label="切换到项目 Gone folder（工作区不可用）"]');
+const removeGoneCalls = () => calls.filter(call => call.name === "remove_workbench_project_folder" && call.args.root === "/work/gone");
+const originalConfirm = window.confirm;
+window.confirm = message => { assert.match(message, /\/work\/gone/); return false; };
+assert.ok(missingProject());
+await act(async () => { missingProject()!.click(); await new Promise(resolve => setTimeout(resolve, 0)); });
+assert.ok(missingProject(), "cancelling preserves the saved project");
+assert.equal(removeGoneCalls().length, 0);
+assert.equal(document.querySelector('[aria-label="移除空项目 kept"]'), null, "missing folders with history remain protected");
+
+window.confirm = () => { missingProjectFixture.__missingWorkspaceRoots = ["/work/kept"]; return true; };
+await act(async () => { missingProject()!.click(); await new Promise(resolve => setTimeout(resolve, 0)); });
+assert.ok(missingProject(), "native refusal preserves a folder that returned before confirmation");
+
+missingProjectFixture.__missingWorkspaceRoots = ["/work/gone", "/work/kept"];
+window.confirm = () => true;
+await act(async () => { missingProject()!.click(); await new Promise(resolve => setTimeout(resolve, 0)); });
+assert.equal(document.querySelector('.tauri-project-group[aria-label="Gone folder"]'), null);
+const goneRemovals = removeGoneCalls();
+assert.equal(Reflect.get(goneRemovals[goneRemovals.length - 1]!.args, "onlyIfMissing"), true);
+assert.ok(document.querySelector('.tauri-project-group[aria-label="kept"]'));
+window.confirm = originalConfirm;
+missingProjectFixture.__missingWorkspaceRoots = [];
+await act(async () => { root.unmount(); });
+
 // The native picker and Storage page edit a Preview-only default used by New.
 localStorage.removeItem("reasonix.tauri.default-workspace.v1");
 (globalThis as unknown as { __chosenWorkspaceRoot: string }).__chosenWorkspaceRoot = "/work/chosen";

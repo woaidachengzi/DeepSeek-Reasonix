@@ -315,8 +315,11 @@ export function rememberTauriWorkbenchProjectFolder(root) {
   return Promise.resolve({ folders: folders.slice() });
 }
 
-export function removeTauriWorkbenchProjectFolder(root) {
-  record("remove_workbench_project_folder", { root });
+export function removeTauriWorkbenchProjectFolder(root, onlyIfMissing = false) {
+  record("remove_workbench_project_folder", onlyIfMissing ? { root, onlyIfMissing } : { root });
+  if (onlyIfMissing && !(globalThis.__missingWorkspaceRoots ?? []).includes(root)) {
+    return Promise.reject(new Error("project folder can no longer be confirmed missing"));
+  }
   if (globalThis.__removeProjectFolderFailure) return Promise.reject(new Error("test catalog write failed"));
   globalThis.__savedProjectFolders = (globalThis.__savedProjectFolders ?? []).filter(folder => folder.root !== root);
   return Promise.resolve({ folders: globalThis.__savedProjectFolders.slice() });
@@ -356,7 +359,8 @@ export function tauriPendingSessionTitleRecoveries() {
 export function tauriWorkspaceRootsAvailability(roots) {
   record("workspace_roots_availability", { roots });
   const unavailable = new Set(globalThis.__unavailableWorkspaceRoots ?? []);
-  return Promise.resolve(roots.map(root => !unavailable.has(root)));
+  const missing = new Set(globalThis.__missingWorkspaceRoots ?? []);
+  return Promise.resolve(roots.map(root => missing.has(root) ? "missing" : unavailable.has(root) ? "invalid" : "available"));
 }
 
 export function tauriImportLegacySessionCatalog() {

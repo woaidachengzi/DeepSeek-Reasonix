@@ -1411,33 +1411,47 @@ async fn bridge_fork_session(app: tauri::AppHandle, request: ForkSessionRequest)
         .await.map_err(|error| format!("fork session task failed: {error}"))?
 }
 
-fn workspace_root_is_available(root: &str) -> Option<bool> {
+#[derive(Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum WorkspaceRootStatus {
+    Available,
+    Missing,
+    Invalid,
+    Unknown,
+}
+
+fn workspace_root_status(root: &str) -> WorkspaceRootStatus {
     if root.trim().is_empty() || root.len() > 4096 || !Path::new(root).is_absolute() {
-        return Some(false);
+        return WorkspaceRootStatus::Invalid;
     }
     match std::fs::metadata(root) {
-        Ok(metadata) => Some(metadata.is_dir()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
-        Err(_)
+        Ok(metadata) if metadata.is_dir() => WorkspaceRootStatus::Available,
+        Ok(_) => WorkspaceRootStatus::Invalid,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Windows can report a missing path when an ancestor is a file.
             if Path::new(root).ancestors().skip(1).any(|parent| {
                 std::fs::metadata(parent).is_ok_and(|metadata| !metadata.is_dir())
-            }) =>
-        {
-            Some(false)
+            }) {
+                WorkspaceRootStatus::Invalid
+            } else {
+                WorkspaceRootStatus::Missing
+            }
         }
-        Err(_) => None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => WorkspaceRootStatus::Invalid,
+        Err(_) => WorkspaceRootStatus::Unknown,
     }
 }
 
 #[tauri::command]
-fn workspace_roots_availability(roots: Vec<String>) -> Result<Vec<Option<bool>>, String> {
+async fn workspace_roots_availability(roots: Vec<String>) -> Result<Vec<WorkspaceRootStatus>, String> {
     if roots.len() > 200 {
         return Err("too many workspace roots to inspect".into());
     }
-    Ok(roots
-        .iter()
-        .map(|root| workspace_root_is_available(root))
-        .collect())
+    tauri::async_runtime::spawn_blocking(move || {
+        roots.iter().map(|root| workspace_root_status(root)).collect()
+    })
+    .await
+    .map_err(|error| format!("inspect workspace folders task failed: {error}"))
 }
 
 #[tauri::command]
@@ -2271,8 +2285,12 @@ fn rename_workbench_project_folder(
 async fn remove_workbench_project_folder(
     app: tauri::AppHandle,
     root: String,
+    only_if_missing: Option<bool>,
 ) -> Result<WorkbenchProjectFoldersResponse, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        if only_if_missing == Some(true) && workspace_root_status(&root) != WorkspaceRootStatus::Missing {
+            return Err("project folder can no longer be confirmed missing".into());
+        }
         let catalog = app.state::<WorkbenchProjectCatalog>();
         catalog.remove(&root)?;
         Ok(merged_workbench_project_folders(&app.state::<BridgeSupervisor>(), &catalog))
@@ -5489,22 +5507,26 @@ mod workbench_page_lifecycle_tests {
 
 #[cfg(test)]
 mod workspace_availability_tests {
-    use super::workspace_root_is_available;
+    use super::{workspace_root_status, WorkspaceRootStatus};
 
     #[test]
     fn workspace_availability_distinguishes_invalid_and_existing_directories() {
-        assert_eq!(workspace_root_is_available("relative/project"), Some(false));
-        assert_eq!(workspace_root_is_available(""), Some(false));
+        assert_eq!(workspace_root_status("relative/project"), WorkspaceRootStatus::Invalid);
+        assert_eq!(workspace_root_status(""), WorkspaceRootStatus::Invalid);
         assert_eq!(
-            workspace_root_is_available(&std::env::temp_dir().to_string_lossy()),
-            Some(true)
+            workspace_root_status(&std::env::temp_dir().to_string_lossy()),
+            WorkspaceRootStatus::Available
         );
         let home = tempfile::tempdir().expect("isolated workspace parent");
+        assert_eq!(
+            workspace_root_status(&home.path().join("missing").to_string_lossy()),
+            WorkspaceRootStatus::Missing
+        );
         let file = home.path().join("regular-file");
         std::fs::write(&file, b"not a directory").expect("write regular file");
         assert_eq!(
-            workspace_root_is_available(&file.join("child").to_string_lossy()),
-            Some(false)
+            workspace_root_status(&file.join("child").to_string_lossy()),
+            WorkspaceRootStatus::Invalid
         );
     }
 }

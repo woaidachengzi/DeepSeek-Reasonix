@@ -1624,9 +1624,9 @@ export async function rememberTauriWorkbenchProjectFolder(root: string): Promise
   return invoke<TauriWorkbenchProjectFolders>("remember_workbench_project_folder", { root });
 }
 
-export async function removeTauriWorkbenchProjectFolder(root: string): Promise<TauriWorkbenchProjectFolders> {
+export async function removeTauriWorkbenchProjectFolder(root: string, onlyIfMissing = false): Promise<TauriWorkbenchProjectFolders> {
   requireTauri();
-  return invoke<TauriWorkbenchProjectFolders>("remove_workbench_project_folder", { root });
+  return invoke<TauriWorkbenchProjectFolders>("remove_workbench_project_folder", onlyIfMissing ? { root, onlyIfMissing } : { root });
 }
 
 export async function renameTauriWorkbenchProjectFolder(root: string, title: string): Promise<TauriWorkbenchProjectFolders> {
@@ -1664,9 +1664,11 @@ export async function tauriPendingSessionTitleRecoveries(): Promise<TauriPending
   return invoke<TauriPendingSessionTitleRecovery[]>("bridge_pending_session_title_recoveries");
 }
 
-export async function tauriWorkspaceRootsAvailability(roots: string[]): Promise<(boolean | null)[]> {
+export type TauriWorkspaceRootStatus = "available" | "missing" | "invalid" | "unknown";
+
+export async function tauriWorkspaceRootsAvailability(roots: string[]): Promise<TauriWorkspaceRootStatus[]> {
   requireTauri();
-  return invoke<(boolean | null)[]>("workspace_roots_availability", { roots });
+  return invoke<TauriWorkspaceRootStatus[]>("workspace_roots_availability", { roots });
 }
 
 export async function tauriImportLegacySessionCatalog(): Promise<number> {

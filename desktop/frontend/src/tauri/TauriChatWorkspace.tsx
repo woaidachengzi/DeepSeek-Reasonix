@@ -228,6 +228,7 @@ import {
   tauriImportUnclaimedSessions,
   tauriWorkbenchProjectFolders,
   tauriWorkspaceRootsAvailability,
+  type TauriWorkspaceRootStatus,
   tauriSessionPreviews,
   openTauriExternalURL,
   tauriTitleError,
@@ -486,7 +487,7 @@ export function TauriSessionPreview() {
   const [sessionPageInitialLoading, setSessionPageInitialLoading] = useState(true);
   const [sessionPageNotice, setSessionPageNotice] = useState("");
   const [sessionPageError, setSessionPageError] = useState("");
-  const [workspaceAvailability, setWorkspaceAvailability] = useState<Record<string, boolean | null>>({});
+  const [workspaceAvailability, setWorkspaceAvailability] = useState<Record<string, TauriWorkspaceRootStatus>>({});
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>(loadCollapsedProjectGroups);
   const [sessionSearch, setSessionSearch] = useState("");
   const [defaultWorkspace, setDefaultWorkspace] = useState(getTauriDefaultWorkspace);
@@ -872,7 +873,7 @@ export function TauriSessionPreview() {
           if (request !== projectRootsRequestRef.current) return;
           setWorkspaceAvailability(previous => ({
             ...previous,
-            ...Object.fromEntries(batch.map((root, index) => [root, availability[index] ?? null])),
+            ...Object.fromEntries(batch.map((root, index) => [root, availability[index] ?? "unknown"])),
           }));
         } catch {
           // Workspace availability is informational; a failed probe must not block session access.
@@ -2239,13 +2240,43 @@ export function TauriSessionPreview() {
     if (!session) setWorkspaceRoot("");
   }
 
-  async function removeProject(root: string) {
+  function unavailableProjectRoot(root: string) {
+    return workspaceAvailability[root] === "missing" || workspaceAvailability[root] === "invalid";
+  }
+
+  async function checkProjectFolder(root: string, canRemove: boolean, open: () => void) {
+    if (busy || submitInFlightRef.current || navigationInFlightRef.current) return;
+    navigationInFlightRef.current = true;
+    let status: TauriWorkspaceRootStatus | undefined;
+    try {
+      [status] = await tauriWorkspaceRootsAvailability([root]);
+      setWorkspaceAvailability(previous => ({ ...previous, [root]: status ?? "unknown" }));
+    } catch (cause) {
+      setError(tauriMessageFrom(cause));
+      return;
+    } finally {
+      navigationInFlightRef.current = false;
+    }
+    if (status === "missing") {
+      if (canRemove) await removeProject(root, true);
+      else setError(`${t("workspace.projectFolderMissingBadge")}\n${root}`);
+      return;
+    }
+    if (status === "invalid") {
+      setError(t("workspace.projectFolderInvalid", { path: root }));
+      return;
+    }
+    open();
+  }
+
+  async function removeProject(root: string, onlyIfMissing = false) {
     if (!root || busy) return;
+    if (onlyIfMissing && !window.confirm(`${t("workspace.projectFolderMissingBadge")}\n${root}\n\n${t("projectTree.confirmRemoveProject")}`)) return;
     projectFoldersRevisionRef.current += 1;
     setBusy(true);
     setProjectFoldersWarning("");
     try {
-      const result = await removeTauriWorkbenchProjectFolder(root);
+      const result = await removeTauriWorkbenchProjectFolder(root, onlyIfMissing);
       setProjectFolders(result.folders.map(folder => ({ root: folder.root, title: folder.title })));
       setProjectFoldersWarning(result.warning ? tauriMessageFrom(result.warning) : "");
       setEditingProjectRoot(null);
@@ -3766,7 +3797,15 @@ export function TauriSessionPreview() {
         <nav className="tauri-sidebar__sessions">
           {visibleTabs.length === 0 && sessionPageInitialLoading && <p className="tauri-sidebar__empty" role="status">正在加载对话…</p>}
           {visibleTabs.length === 0 && !sessionPageInitialLoading && sessionPageError && <p className="tauri-sidebar__empty" role="status">会话列表暂不可用。</p>}
-          {searchedProjectGroups.length === 0 && !sessionPageInitialLoading && !sessionPageError ? <p className="tauri-sidebar__empty">{searchingSessions ? "没有匹配的会话或项目。" : "还没有对话，开始一个新话题吧。"}</p> : searchedProjectGroups.map(group => group.root ? (
+          {searchedProjectGroups.length === 0 && !sessionPageInitialLoading && !sessionPageError ? <p className="tauri-sidebar__empty">{searchingSessions ? "没有匹配的会话或项目。" : "还没有对话，开始一个新话题吧。"}</p> : searchedProjectGroups.map(group => {
+            const root = group.root;
+            if (!root) return group.sessions.map(tab => <SessionRow key={tab.sessionId} tab={tab} active={session?.id === tab.sessionId} retryActive={Boolean(historyError) && !historyLoading} busy={busy || isReadOnlyWorkbenchSource(sessionPageSource)} runtimeState={runtimeState(tab.sessionId)} switchingBlocked={targetIsBusy(tab.sessionId)} onActivate={() => void activateSession(tab.sessionId, tab.workspaceRoot)} onDelete={() => void deleteSession(tab)} onArchive={canArchiveWorkbenchSession(tab) ? () => void changeSessionArchive(tab, true) : undefined} />);
+            const historyUnloaded = projectGroupHasUnloadedSessions(group, projectHistoryMayBeIncomplete);
+            const canRemove = !occupiedProjectKeys.has(group.key) && !historyUnloaded;
+            const unavailable = unavailableProjectRoot(root);
+            const missing = workspaceAvailability[root] === "missing";
+            const latest = group.sessions.find(tab => !isMissingWorkbenchSession(tab));
+            return (
             <section className="tauri-project-group" key={group.key} aria-label={group.label}>
               <div className="tauri-project-group__heading">
                 <button type="button" className="tauri-project-group__toggle" aria-label={`${!searchingSessions && collapsedProjects[group.key] ? "展开" : "收起"} ${group.label}`} aria-expanded={searchingSessions || !collapsedProjects[group.key]} disabled={searchingSessions} onClick={() => setCollapsedProjects(previous => {
@@ -3777,18 +3816,25 @@ export function TauriSessionPreview() {
                 })}>
                   {!searchingSessions && collapsedProjects[group.key] ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
                 </button>
-                {editingProjectRoot === group.root ? <form className="tauri-project-title-edit" onSubmit={event => { event.preventDefault(); void saveProjectTitle(group.root!); }}>
+                {editingProjectRoot === root ? <form className="tauri-project-title-edit" onSubmit={event => { event.preventDefault(); void saveProjectTitle(root); }}>
                   <input autoFocus maxLength={1024} value={projectTitleDraft} aria-label={`重命名项目 ${group.label}`} onChange={event => setProjectTitleDraft(event.target.value)} onKeyDown={event => { if (event.key === "Escape") setEditingProjectRoot(null); }} />
                   <button type="submit" aria-label="保存项目名称" disabled={busy}><Check size={13} /></button>
                   <button type="button" aria-label="取消重命名项目" disabled={busy} onClick={() => setEditingProjectRoot(null)}><X size={13} /></button>
-                </form> : <button type="button" className={`tauri-project-group__select${activeProjectKey === group.key ? " is-active" : ""}`} aria-current={activeProjectKey === group.key ? "location" : undefined} title={projectGroupHasUnloadedSessions(group, projectHistoryMayBeIncomplete) ? projectHistoryUnavailableHint : workspaceAvailability[group.root] === false ? `${group.root}\n工作区不可用；已有会话仍可打开` : group.root} aria-label={`切换到项目 ${group.label}${projectGroupHasUnloadedSessions(group, projectHistoryMayBeIncomplete) ? sessionPageSource === "legacy" ? "（持久目录未核验，先重新检查）" : "（历史会话尚未加载，先加载更多）" : workspaceAvailability[group.root] === false ? "（工作区不可用）" : ""}`} disabled={busy || isReadOnlyWorkbenchSource(sessionPageSource) || projectGroupHasUnloadedSessions(group, projectHistoryMayBeIncomplete) || (group.sessions.length > 0 && !group.sessions.some(tab => !isMissingWorkbenchSession(tab)))} onClick={() => { const latest = group.sessions.find(tab => !isMissingWorkbenchSession(tab)); if (latest) { if (latest.sessionId !== session?.id) void activateSession(latest.sessionId, latest.workspaceRoot); } else setWorkspaceRoot(group.root || ""); }}><FolderOpen size={14} /><span>{group.label}</span>{projectGroupHasUnloadedSessions(group, projectHistoryMayBeIncomplete) && <small className="tauri-project-group__unloaded">{sessionPageSource === "legacy" ? "目录未核验" : "历史未加载"}</small>}{workspaceAvailability[group.root] === false && <small className="tauri-project-group__unavailable">工作区不可用</small>}<small>{group.sessions.length}</small></button>}
-                <button type="button" className="tauri-project-group__rename" aria-label={`重命名项目 ${group.label}`} title="重命名项目" disabled={busy || editingProjectRoot !== null} onClick={() => { setEditingProjectRoot(group.root || null); setProjectTitleDraft(group.title ?? ""); }}><Pencil size={12} /></button>
-                {!occupiedProjectKeys.has(group.key) && <button type="button" className="tauri-project-group__remove" aria-label={`移除空项目 ${group.label}`} title="从侧栏移除项目，保留磁盘文件和历史对话" disabled={busy || editingProjectRoot !== null} onClick={() => void removeProject(group.root!)}><Trash2 size={12} /></button>}
-                <button type="button" className="tauri-project-group__new" aria-label={`在 ${group.label} 中新建对话`} title={workspaceAvailability[group.root] === false ? "工作区不可用，无法在此处新建对话" : "在此项目新建对话"} disabled={busy || isReadOnlyWorkbenchSource(sessionPageSource) || workspaceAvailability[group.root] === false} onClick={() => void createSession(group.root || "")}><Plus size={14} /></button>
+                </form> : <button type="button" className={`tauri-project-group__select${activeProjectKey === group.key ? " is-active" : ""}`} aria-current={activeProjectKey === group.key ? "location" : undefined} title={historyUnloaded ? projectHistoryUnavailableHint : unavailable ? `${root}\n工作区不可用；已有会话仍可打开` : root} aria-label={`切换到项目 ${group.label}${historyUnloaded ? sessionPageSource === "legacy" ? "（持久目录未核验，先重新检查）" : "（历史会话尚未加载，先加载更多）" : unavailable ? "（工作区不可用）" : ""}`} disabled={busy || isReadOnlyWorkbenchSource(sessionPageSource) || historyUnloaded || (group.sessions.length > 0 && !latest)} onClick={() => {
+                  if (latest) {
+                    if (latest.sessionId !== session?.id) void activateSession(latest.sessionId, latest.workspaceRoot);
+                  } else {
+                    void checkProjectFolder(root, canRemove, () => setWorkspaceRoot(root));
+                  }
+                }}><FolderOpen size={14} /><span>{group.label}</span>{historyUnloaded && <small className="tauri-project-group__unloaded">{sessionPageSource === "legacy" ? "目录未核验" : "历史未加载"}</small>}{unavailable && <small className="tauri-project-group__unavailable">{missing ? t("workspace.projectFolderMissingBadge") : "工作区不可用"}</small>}<small>{group.sessions.length}</small></button>}
+                <button type="button" className="tauri-project-group__rename" aria-label={`重命名项目 ${group.label}`} title="重命名项目" disabled={busy || editingProjectRoot !== null} onClick={() => { setEditingProjectRoot(root); setProjectTitleDraft(group.title ?? ""); }}><Pencil size={12} /></button>
+                {canRemove && <button type="button" className="tauri-project-group__remove" aria-label={`移除空项目 ${group.label}`} title="从侧栏移除项目，保留磁盘文件和历史对话" disabled={busy || editingProjectRoot !== null} onClick={() => void removeProject(root, missing)}><Trash2 size={12} /></button>}
+                <button type="button" className="tauri-project-group__new" aria-label={`在 ${group.label} 中新建对话`} title={unavailable ? "工作区不可用，无法在此处新建对话" : "在此项目新建对话"} disabled={busy || isReadOnlyWorkbenchSource(sessionPageSource) || unavailable} onClick={() => void checkProjectFolder(root, canRemove, () => createSession(root))}><Plus size={14} /></button>
               </div>
               {(searchingSessions || !collapsedProjects[group.key]) && group.sessions.map(tab => <SessionRow key={tab.sessionId} tab={tab} active={session?.id === tab.sessionId} retryActive={Boolean(historyError) && !historyLoading} busy={busy || isReadOnlyWorkbenchSource(sessionPageSource)} runtimeState={runtimeState(tab.sessionId)} switchingBlocked={targetIsBusy(tab.sessionId)} onActivate={() => void activateSession(tab.sessionId, tab.workspaceRoot)} onDelete={() => void deleteSession(tab)} onArchive={canArchiveWorkbenchSession(tab) ? () => void changeSessionArchive(tab, true) : undefined} />)}
             </section>
-          ) : group.sessions.map(tab => <SessionRow key={tab.sessionId} tab={tab} active={session?.id === tab.sessionId} retryActive={Boolean(historyError) && !historyLoading} busy={busy || isReadOnlyWorkbenchSource(sessionPageSource)} runtimeState={runtimeState(tab.sessionId)} switchingBlocked={targetIsBusy(tab.sessionId)} onActivate={() => void activateSession(tab.sessionId, tab.workspaceRoot)} onDelete={() => void deleteSession(tab)} onArchive={canArchiveWorkbenchSession(tab) ? () => void changeSessionArchive(tab, true) : undefined} />))}
+          );
+          })}
           {sessionPageSource === "identity_unverified" && <p className="tauri-sidebar__page-note" role="status">
             正在只读显示未完成 shadow 核验的持久身份目录（{sessionPageDirectoryCount ?? tabs.length} 条）；不能据此打开、重命名、删除或新建会话。原因：{sessionPageCatalogWarning ? "旧会话兼容目录不可读" : catalogAudit ? sessionShadowDifferenceSummary(catalogAudit) : "shadow 报告不可用"}。请先重新检查并处理差异。
           </p>}

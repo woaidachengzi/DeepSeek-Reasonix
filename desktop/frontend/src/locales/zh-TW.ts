@@ -229,6 +229,8 @@ export const zhTW: Record<DictKey, string> = {
   "scope.project": "專案 · {name}",
 
   // 工作區面板
+  "workspace.projectFolderMissingBadge": "目錄不存在",
+  "workspace.projectFolderInvalid": "專案路徑不是目錄：{path}。請選擇現有目錄。",
   "workspace.title": "工作區",
   "workspace.open": "開啟工作區面板",
   "workspace.close": "關閉工作區面板",
