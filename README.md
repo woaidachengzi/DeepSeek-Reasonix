@@ -22,7 +22,7 @@ Updated **2026-11-07**. Versions belong to separate build configurations, not on
 | --- | --- | --- |
 | Isolated Tauri Preview | `0.1.0` | Separate managed profile for development and migration evaluation |
 | macOS original-profile edition | `0.1.58` | Prepared original `~/.reasonix` profile; native macOS computer-control engine |
-| macOS Cua edition | `0.1.82` | Same takeover application identity and prepared profile; bundles the Cua Rust runtime and accepted P0–P2 hardening; macOS 14+ |
+| macOS Cua edition | `0.1.83` | Same takeover application identity and prepared profile; bundles the Cua Rust runtime, faster long-session saves, and missing project folder recovery; macOS 14+ |
 | GNU/Linux Cua Preview | `0.1.80` | Preview identity; ARM64 Ubuntu package and scoped acceptance recorded below |
 
 Sources: [Preview](./desktop/tauri/tauri.conf.json), [takeover](./desktop/tauri/tauri.takeover.conf.json), [macOS Cua](./desktop/tauri/tauri.cua.conf.json), [Linux Cua](./desktop/tauri/tauri.cua.linux.conf.json). Check **Runtime status → Build and version details** for the app actually running. Source support alone does not switch an ordinary installation to Cua.
