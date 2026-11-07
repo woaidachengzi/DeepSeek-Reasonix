@@ -41,7 +41,7 @@ pub fn load() -> Result<Option<Fixture>, String> {
     read(Path::new(&directory)).map(Some)
 }
 
-fn private(path: &Path, directory: bool) -> Result<fs::Metadata, String> {
+pub(crate) fn private(path: &Path, directory: bool) -> Result<fs::Metadata, String> {
     let meta = fs::symlink_metadata(path).map_err(|_| "Private UI fixture missing")?;
     // SAFETY: geteuid has no arguments or side effects and is available on macOS.
     let uid = unsafe { geteuid() };

@@ -192,12 +192,10 @@ fn run_parallel(
     let control = directory
         .canonicalize()
         .map_err(|_| "parallel fixture controls unavailable")?;
-    if profile.status().takeover_profile
-        || !home.starts_with("/private/tmp")
-        || !control.starts_with("/private/tmp")
-    {
+    if profile.status().takeover_profile {
         return Err("parallel acceptance requires a private Preview fixture".into());
     }
+    parallel_fixture_paths(&home, &control)?;
     let config = std::fs::read_to_string(home.join("config.toml"))
         .map_err(|_| "parallel fixture config unavailable")?;
     let fixture: serde_json::Value = serde_json::from_slice(
@@ -293,6 +291,25 @@ fn run_parallel(
     )
 }
 
+// A fixture is defined by ownership and layout, not the disk containing it.
+// Both the historical /private/tmp runner and managed external TMPDIR use
+// an owned 0700 root with the admitted core/tmp pair.
+fn parallel_fixture_paths(home: &Path, control: &Path) -> Result<(), String> {
+    let root = control.parent().ok_or("parallel fixture root unavailable")?;
+    if !root.file_name().and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("reasonix-parallel-native-"))
+        || home != root.join("core") || control != root.join("tmp") {
+        return Err("parallel acceptance requires its isolated core/tmp layout".into());
+    }
+    for directory in [root, home, control] {
+        if directory.canonicalize().map_err(|_| "parallel fixture unavailable")? != directory {
+            return Err("parallel fixture must use canonical directories".into());
+        }
+        crate::legacy_ui_fixture::private(directory, true)?;
+    }
+    Ok(())
+}
+
 fn parallel_fixture_config(config: &str, port: u64) -> bool {
     let expected = format!("default_model = \"local/alpha\"\n\n[desktop]\nprovider_access = [\"local\"]\n\n[[providers]]\nname = \"local\"\nkind = \"openai\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\nmodels = [\"alpha\"]\ndefault = \"alpha\"\n");
     config.trim() == expected.trim()
@@ -300,7 +317,29 @@ fn parallel_fixture_config(config: &str, port: u64) -> bool {
 
 #[cfg(test)]
 mod parallel_tests {
-    use super::parallel_fixture_config;
+    use super::{parallel_fixture_config, parallel_fixture_paths};
+
+    #[test]
+    fn parallel_fixture_accepts_owned_volume_independent_layout_only() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let fixture = tempfile::Builder::new().prefix("reasonix-parallel-native-").tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let home = root.join("core");
+        let control = root.join("tmp");
+        for directory in [&home, &control] {
+            std::fs::create_dir(directory).unwrap();
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        parallel_fixture_paths(&home, &control).unwrap();
+        assert!(parallel_fixture_paths(&home, &root.join("other")).is_err());
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(parallel_fixture_paths(&home, &control).is_err());
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let alias = root.join("alias");
+        symlink(&home, &alias).unwrap();
+        assert!(parallel_fixture_paths(&alias, &control).is_err());
+    }
     #[test]
     fn parallel_fixture_refuses_remote_provider_and_credentials() {
         let config = "default_model = \"local/alpha\"\n\n[desktop]\nprovider_access = [\"local\"]\n\n[[providers]]\nname = \"local\"\nkind = \"openai\"\nbase_url = \"http://127.0.0.1:1234/v1\"\nmodels = [\"alpha\"]\ndefault = \"alpha\"\n";
