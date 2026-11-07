@@ -14,9 +14,10 @@ import (
 // State an external caller arms before a Run lives in pendingTurn; state that
 // outlives the Run lives in taskRuntime or sessionRuntime.
 type turnRuntime struct {
-	writeRecovery  map[string]provider.ToolCall // unresolved prior effects; reverified before reuse
-	runMaxSteps    int
-	runMaxStepsKey string
+	artifactRepairAttempted bool
+	writeRecovery           map[string]provider.ToolCall // unresolved prior effects; reverified before reuse
+	runMaxSteps             int
+	runMaxStepsKey          string
 
 	terminal           terminalProtocolState
 	usedAnyTool        bool
@@ -35,6 +36,7 @@ type turnRuntime struct {
 
 	executorHandoff bool
 	input           string
+	userMessageID   string // identity of this Run's authored request, never a host nudge
 	workDurationMs  func() int64
 
 	// budget is the turn's spend axis: tokens, money, wall clock.

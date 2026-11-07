@@ -9,6 +9,7 @@
 // fit/center simply reset the user transform.
 
 export interface MermaidPanZoomOptions {
+  onTransform?: () => void;
   minZoom?: number;
   maxZoom?: number;
   zoomScaleSensitivity?: number;
@@ -87,6 +88,7 @@ export function createMermaidPanZoom(svg: SVGSVGElement, options: MermaidPanZoom
     const m = measure(svg);
     if (!m) return;
     viewport.setAttribute("transform", `translate(${num(panX / m.fitScale)} ${num(panY / m.fitScale)}) scale(${num(scale)})`);
+    options.onTransform?.();
   };
 
   // Keep the content point under (clientX, clientY) fixed while zooming.

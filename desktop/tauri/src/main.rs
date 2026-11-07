@@ -4866,6 +4866,7 @@ fn main() {
             export_user_theme,
             export_frontend_diagnostics,
             ai_trace::export_ai_trace,
+            ai_trace::model_request_timings,
             open_external_url,
             open_external_link,
             local_paths::open_local_path,

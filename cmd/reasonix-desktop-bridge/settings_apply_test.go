@@ -190,6 +190,10 @@ provider_access = ["settings-apply"]
 	if next == old {
 		t.Fatal("saved key did not replace controller")
 	}
+	if next.modelTimings == nil || next.modelTimings == old.modelTimings || len(next.modelTimings.snapshot()) == 0 {
+		t.Fatal("settings replacement must install fresh model diagnostics and record its own request")
+	}
+
 	auth := next.controller.SessionAuthorizations()
 	if len(auth.Grants) != 1 || auth.Grants[0] != "bash|go test ./..." || len(auth.PlanModeReadOnlyCommands) != 1 {
 		t.Fatalf("lost session authorizations: %+v", auth)

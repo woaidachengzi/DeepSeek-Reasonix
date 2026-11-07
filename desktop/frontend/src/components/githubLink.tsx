@@ -1,6 +1,6 @@
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, ReactNode } from "react";
-import { Copy, ExternalLink, FileCode, FolderOpen, Hash, Mail, Save } from "lucide-react";
+import { Copy, ExternalLink, FileCode, FolderOpen, Hash, Image as ImageIcon, Mail, Save } from "lucide-react";
 import { app, openExternal } from "../lib/bridge";
 import { writeClipboardText } from "../lib/clipboard";
 import { t } from "../lib/i18n";
@@ -10,6 +10,7 @@ import { useToast } from "../lib/toast";
 import { LocalPathActionContext, SourceReferenceContext } from "./SourceReferenceContext";
 import { parseSourceReference } from "../lib/sourceReference";
 import { ContextMenu, contextMenuPointFromEvent, type ContextMenuItem, type ContextMenuPoint } from "./ContextMenu";
+import { MarkdownImagePreviewContext, MarkdownImageResolverContext } from "./MarkdownImageContext";
 
 export { localPathFromHref } from "../lib/localFileUrl";
 
@@ -196,6 +197,18 @@ function LocalPathMarkdownLink({
   const { showToast } = useToast();
   const [menuPoint, setMenuPoint] = useState<ContextMenuPoint | null>(null);
   const [openers, setOpeners] = useState<ExternalOpenersView>({ openers: [], preferred: "" });
+  const resolveImage = useContext(MarkdownImageResolverContext);
+  const previewImage = useContext(MarkdownImagePreviewContext);
+  const canPreview = Boolean(resolveImage && previewImage && /\.(?:png|jpe?g|gif|webp|svg)$/i.test(path));
+  const imageOwner = useMemo(() => ({}), [path, resolveImage, previewImage]);
+  const activeImageOwner = useRef<object | null>(null);
+  const imageRequest = useRef(0);
+  useLayoutEffect(() => {
+    activeImageOwner.current = imageOwner;
+    return () => {
+      if (activeImageOwner.current === imageOwner) activeImageOwner.current = null;
+    };
+  }, [imageOwner]);
 
   const closeMenu = useCallback(() => setMenuPoint(null), []);
   const openDefault = useCallback(() => {
@@ -204,6 +217,25 @@ function LocalPathMarkdownLink({
       showToast(t("externalOpener.failed", { name: t("externalOpener.openDefault"), error: localPathErrorText(error) }), "error");
     });
   }, [closeMenu, path, showToast]);
+  const openImage = useCallback(() => {
+    closeMenu();
+    if (!canPreview || !resolveImage || !previewImage || activeImageOwner.current !== imageOwner) return;
+    const request = ++imageRequest.current;
+    const current = () => activeImageOwner.current === imageOwner && imageRequest.current === request;
+    // The owned image resolver applies the same path, decode and SVG rules
+    // as inline images. A refusal never launches the system's default app.
+    void Promise.resolve().then(() => current() ? resolveImage(path) : null).then(image => {
+      if (!current() || !image) return;
+      if (image.errorCode || !image.url) {
+        showToast(t("imageViewer.openFailed"), "error");
+        return;
+      }
+      previewImage({ url: image.url, name: image.filename || path.split(/[\\/]/).pop() });
+    }).catch(() => {
+      if (current()) showToast(t("imageViewer.openFailed"), "error");
+    });
+  }, [canPreview, closeMenu, imageOwner, path, previewImage, resolveImage, showToast]);
+  const openPrimary = canPreview ? openImage : openDefault;
   const openerRequestRef = useRef(0);
   const mountedRef = useRef(true);
   const refreshOpeners = useCallback(() => {
@@ -241,6 +273,12 @@ function LocalPathMarkdownLink({
       onSelect: () => openWith(opener),
     }));
     return [
+      ...(canPreview ? [{
+        key: "preview-image",
+        icon: <ImageIcon size={13} />,
+        label: t("imageViewer.previewImage"),
+        onSelect: openImage,
+      }] : []),
       {
         key: "open-default",
         icon: <ExternalLink size={13} />,
@@ -290,22 +328,23 @@ function LocalPathMarkdownLink({
         },
       },
     ];
-  }, [closeMenu, openDefault, openWith, openers.openers, path, showToast]);
+  }, [canPreview, closeMenu, openDefault, openImage, openWith, openers.openers, path, showToast]);
 
   return (
     <>
       <a
         className="md-rich-link md-rich-link--local"
         href={href}
+        title={canPreview ? t("imageViewer.clickToPreview") : undefined}
         onClick={(event) => {
           event.preventDefault();
           closeMenu();
-          openDefault();
+          openPrimary();
         }}
         onAuxClick={(event) => {
           if (event.button !== 1) return;
           event.preventDefault();
-          openDefault();
+          openPrimary();
         }}
         onMouseDown={(event) => {
           if (event.button === 1) event.preventDefault();
@@ -317,7 +356,7 @@ function LocalPathMarkdownLink({
           refreshOpeners();
         }}
       >
-        <ExternalLink aria-hidden="true" size={13} strokeWidth={2} />
+        {canPreview ? <ImageIcon aria-hidden="true" size={13} strokeWidth={2} /> : <ExternalLink aria-hidden="true" size={13} strokeWidth={2} />}
         <span className="md-rich-link__label">{children}</span>
       </a>
       <ContextMenu
@@ -384,7 +423,8 @@ export function RichMarkdownLink({
       <FileCode aria-hidden="true" size={13} strokeWidth={2} /><span className="md-rich-link__label">{children}</span>
     </a>;
   }
-  // Existing file:// links retain their native opener and rich context menu.
+  // Local image links use the scoped preview; other files retain their native
+  // opener. Explicit native actions stay available in the rich context menu.
   // A line suffix is an explicit request for the workspace source preview.
   if (openSource && source && (source.line !== undefined || nativeLocal === null)) {
     const activate = (event: ReactMouseEvent<HTMLAnchorElement>) => {

@@ -358,6 +358,11 @@ func SendWithRetry(ctx context.Context, httpClient *http.Client, opts SendOption
 			sample := timing.sample("http_attempt", trace.start, attempt+1)
 			sample.ElapsedUS = headersAt.Sub(trace.start).Microseconds()
 			sample.RequestBuildUS = &buildUS
+			// ContentLength is the serialized body size, not token estimates or TLS bytes.
+			if req.ContentLength >= 0 {
+				size := req.ContentLength
+				sample.RequestBytes = &size
+			}
 			sample.Outcome = timingOutcome(ctx, err)
 			trace.fill(&sample)
 			if resp != nil {

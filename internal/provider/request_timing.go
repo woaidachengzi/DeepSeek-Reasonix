@@ -18,6 +18,7 @@ import (
 // headers, credentials, errors, or request/response contents. Optional HTTP
 // offsets are relative to http.Client.Do; nil means no trace hook fired.
 type ModelTiming struct {
+	RequestBytes          *int64 `json:"request_bytes,omitempty"`
 	Stage                 string `json:"stage"`
 	Round                 uint64 `json:"round,omitempty"`
 	SamplingAttempt       string `json:"sampling_attempt,omitempty"`
@@ -58,6 +59,23 @@ func WithModelTimingObserver(ctx context.Context, observe func(ModelTiming)) con
 		return ctx
 	}
 	return context.WithValue(ctx, modelTimingKey{}, modelTimingScope{observe: observe})
+}
+
+// WithAdditionalModelTimingObserver preserves an existing trajectory or file
+// observer while adding a host-local bounded diagnostic sink.
+func WithAdditionalModelTimingObserver(ctx context.Context, observe func(ModelTiming)) context.Context {
+	if observe == nil {
+		return ctx
+	}
+	scope := modelTimingScopeOf(ctx)
+	previous := scope.observe
+	scope.observe = func(sample ModelTiming) {
+		if previous != nil {
+			previous(sample)
+		}
+		observe(sample)
+	}
+	return context.WithValue(ctx, modelTimingKey{}, scope)
 }
 
 func modelTimingScopeOf(ctx context.Context) modelTimingScope {

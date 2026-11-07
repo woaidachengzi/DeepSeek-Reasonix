@@ -934,6 +934,8 @@ export const zh: Record<DictKey, string> = {
   "imageViewer.clickToPreview": "点击查看大图",
   "imageViewer.closePreview": "关闭预览",
   "imageViewer.title": "图片预览",
+  "imageViewer.previewImage": "预览图片",
+  "imageViewer.openFailed": "图片预览失败，请确认文件仍可访问，或右键选择其他打开方式。",
   "composer.attachImageFailed": "图片粘贴失败",
   "composer.attachFileFailed": "文件附加失败",
   "composer.attachDropFailed": "拖放文件附加失败",

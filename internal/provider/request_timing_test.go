@@ -92,9 +92,11 @@ func TestNativeModelTimingSeparatesHeadersRetryAndFirstMeaningfulDelta(t *testin
 	} {
 		t.Run(tc.adapter+"/"+tc.outputKind, func(t *testing.T) {
 			var requests atomic.Int32
+			var actualBodyBytes atomic.Int64
 			release := make(chan struct{})
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				_, _ = io.Copy(io.Discard, r.Body)
+				size, _ := io.Copy(io.Discard, r.Body)
+				actualBodyBytes.Store(size)
 				if requests.Add(1) == 1 && tc.retry {
 					w.WriteHeader(http.StatusServiceUnavailable)
 					_, _ = io.WriteString(w, `{"error":"private-provider-error"}`)
@@ -186,6 +188,9 @@ func TestNativeModelTimingSeparatesHeadersRetryAndFirstMeaningfulDelta(t *testin
 				}
 			}
 			header, first := rows[len(rows)-3], rows[len(rows)-2]
+			if header.RequestBytes == nil || *header.RequestBytes != actualBodyBytes.Load() {
+				t.Fatalf("request body bytes differ: %+v actual %d", header, actualBodyBytes.Load())
+			}
 			if header.Status != http.StatusOK || header.RequestBuildUS == nil || header.ConnectionAtUS == nil || header.RequestWrittenAtUS == nil || header.ResponseFirstByteAtUS == nil ||
 				*header.ConnectionAtUS > *header.RequestWrittenAtUS || *header.RequestWrittenAtUS > *header.ResponseFirstByteAtUS || *header.ResponseFirstByteAtUS > header.ElapsedUS {
 				t.Fatalf("invalid HTTP timing: %+v", header)

@@ -933,6 +933,8 @@ export const en = {
   "imageViewer.clickToPreview": "Click to preview",
   "imageViewer.closePreview": "Close preview",
   "imageViewer.title": "Image preview",
+  "imageViewer.previewImage": "Preview image",
+  "imageViewer.openFailed": "Could not preview the image. Check that the file is accessible, or right-click to choose another application.",
   "composer.attachImageFailed": "Image paste failed",
   "composer.attachFileFailed": "File attach failed",
   "composer.attachDropFailed": "Dropped file attach failed",

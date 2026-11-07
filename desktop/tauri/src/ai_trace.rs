@@ -37,6 +37,47 @@ fn write_report(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+// Project an allowlist before crossing IPC. Neither conversation entries nor
+// tool arguments from the diagnostic export can reach the timing panel.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct ModelTimingView {
+    stage: String,
+    #[serde(default)]
+    round: u64,
+    #[serde(default)]
+    request: u64,
+    #[serde(default)]
+    http_attempt: u32,
+    elapsed_us: u64,
+    request_bytes: Option<u64>,
+    status: Option<u16>,
+}
+
+fn timing_rows(payload: serde_json::Value) -> Result<Vec<ModelTimingView>, String> {
+    let rows = payload
+        .get("recentModelTimings")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("Model timings are unavailable; restart the local service and retry")?;
+    if rows.len() > 256 {
+        return Err("Model timing limit exceeded; refresh the session".into());
+    }
+    rows.iter()
+        .map(|row| {
+            serde_json::from_value(row.clone()).map_err(|_| {
+                "Model timing data is invalid; restart the local service and retry".into()
+            })
+        })
+        .collect()
+}
+
+#[tauri::command]
+pub async fn model_request_timings(
+    supervisor: State<'_, BridgeSupervisor>,
+    request: SessionRequest,
+) -> Result<Vec<ModelTimingView>, String> {
+    timing_rows(supervisor.model_timings(request)?)
+}
+
 #[tauri::command]
 pub async fn export_ai_trace(
     app: tauri::AppHandle,
@@ -85,6 +126,30 @@ pub async fn export_ai_trace(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timing_projection_is_numeric_bounded_and_excludes_history() {
+        let rows = timing_rows(serde_json::json!({
+            "entries": [{"content":"private conversation"}],
+            "recentModelTimings": [{"stage":"http_attempt","round":1,"request":2,
+                "elapsed_us":42,"request_bytes":12345,"status":413,"private":"secret"}]
+        }))
+        .unwrap();
+        let encoded = serde_json::to_string(&rows).unwrap();
+        assert!(encoded.contains("12345"));
+        assert!(encoded.contains("413"));
+        assert!(!encoded.contains("private"));
+        assert!(!encoded.contains("secret"));
+        assert!(timing_rows(
+            serde_json::json!({"recentModelTimings":[{"stage":"x","elapsed_us":-1}]})
+        )
+        .is_err());
+        assert!(timing_rows(
+            serde_json::json!({"recentModelTimings":vec![serde_json::json!({});257]})
+        )
+        .is_err());
+        assert!(timing_rows(serde_json::json!({"entries":[]})).is_err());
+    }
 
     #[test]
     fn bounded_report_and_atomic_destination() {

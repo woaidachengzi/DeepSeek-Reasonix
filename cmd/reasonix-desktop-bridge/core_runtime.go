@@ -29,6 +29,7 @@ import (
 	"reasonix/internal/event"
 	"reasonix/internal/fileref"
 	"reasonix/internal/guardian"
+	"reasonix/internal/imagepreview"
 	"reasonix/internal/mcpdiag"
 	"reasonix/internal/mcplaunch"
 	"reasonix/internal/netclient"
@@ -49,6 +50,15 @@ var ErrKnownSessionMissing = fmt.Errorf("%w: registered transcript is missing", 
 var ErrKnownSessionDeleting = fmt.Errorf("%w: session deletion is in progress", desktopbridge.ErrSessionConflict)
 var ErrKnownSessionDeleted = fmt.Errorf("%w: session was deleted", desktopbridge.ErrSessionConflict)
 
+const desktopChartOutputPolicy = `Desktop chart output: Analysis centered on a trend, shape, computed indicator, time series, or numerical comparison includes an explanatory inline chart when reliable data or extracted turning points are available. The chart is part of completing that analysis. Deliver it after a brief conclusion before offering optional follow-up work.
+For an updated analysis, verify the data's as-of date against the requested period and the current session date. Distinguish provisional observations from completed ones. Compute derived series from the same timestamped source and record their parameters, units, and missing values. Preserve the analytical structure in the chart, including relevant source and computed series, interval bands, key points, and aligned panels for quantities with different units. Use the actual time coordinates. Choose a plotting method that can represent these elements clearly.
+Prefer a suitable chart already produced by a tool or skill. Embed a supported chart file using Markdown image syntax, for example ![Wave analysis](reports/chart.png), with a path inside the current workspace. PNG, JPEG, WebP, and GIF previews are supported. Use native local SVG preview when the host advertises that capability. On raster-only hosts, export a PNG preview from an SVG or HTML chart using an available exporter. Include an original-file link with an absolute file URL, for example [Original chart](file:///absolute/workspace/reports/chart.svg). Verify that the referenced files exist and contain the chart. A path in prose or inline code does not display an image. If a supported preview cannot be produced, provide a working original-file link and explain the preview limitation.
+For a simple trend or comparison that Mermaid can represent completely, a fenced mermaid xychart-beta block is suitable. For turning-point-only data, label the chart as a turning-point schematic and explain that equally spaced categories do not represent elapsed time. Show only available values and disclose gaps and provisional points. An uncertain interpretation or incomplete history still permits plotting the known data. Before delivering a generated image, inspect the final preview with view_image when available, check the plotted values against the calculations, and correct unreadable labels, missing series, clipping, or excessive whitespace. Omit the chart when usable data is absent or the user or workspace explicitly requests another format.`
+
+const desktopSVGPreviewPolicy = `Native local SVG chart preview is available on this host. Create a self-contained static SVG with a finite viewBox, explicit background and contrasting colors, basic shapes, paths, groups, and text. For a detailed chart, use a canvas around 1200 units wide with readable text and adequate margins. Use presentation attributes or simple inline styles. Embed it directly using Markdown image syntax, for example ![Indicator analysis](reports/chart.svg). The host renders the local SVG to a bounded PNG preview, preserving its aspect ratio. view_image can inspect the same SVG through this native renderer. External resources, scripts, embedded images, filters, defs, clip paths, style blocks, use elements, scale, and matrix transforms are unsupported. This capability permits charts without installing plotting libraries or SVG conversion programs.`
+
+const desktopChartTurnReminder = `Apply the desktop chart output requirements to this request, even if earlier replies in this conversation were text-only. When the answer analyzes a trend, shape, computed indicator, time series, or numerical comparison and usable data is available, produce and inspect an explanatory chart, then embed it in the answer with Markdown image syntax and an original-file link. A table, ASCII sketch, bare file path, or offer to draw later does not deliver the chart. Use an existing suitable artifact or create a supported local preview with the available tools. Keep this work within the current request. Respect an explicit user or workspace request for another format; when data or rendering is unavailable, explain the concrete limitation.`
+
 // controllerFactory builds the established Go core only after a bridge client
 // opens a session. It lives with the host because the layering rule keeps
 // internal/desktopbridge free of boot and control imports.
@@ -66,6 +76,11 @@ func newControllerFactory(events *desktopbridge.EventStream) *controllerFactory 
 
 func (f *controllerFactory) options(request desktopbridge.OpenRequest) (boot.Options, *bridgeLifecycleSink, error) {
 	opts := f.base
+	opts.DefaultSystemPromptAddendum = desktopChartOutputPolicy
+	opts.DefaultTurnPromptAddendum = desktopChartTurnReminder
+	if imagepreview.LocalSVGAvailable() {
+		opts.DefaultSystemPromptAddendum += "\n\n" + desktopSVGPreviewPolicy
+	}
 	opts.WorkspaceRoot = request.WorkspaceRoot
 	if strings.TrimSpace(opts.WorkspaceRoot) == "" {
 		// Global sessions share the profile's stable workspace, as in Wails.
@@ -150,6 +165,12 @@ func (f *controllerFactory) options(request desktopbridge.OpenRequest) (boot.Opt
 	if f.ownedEvents != nil {
 		lifecycleSink.ownedSource = f.ownedEvents.NewSource()
 	}
+	lifecycleSink.modelTimings = &modelTimingBuffer{}
+	opts.ModelTimingObserver = lifecycleSink.modelTimings.add
+	workspace := opts.WorkspaceRoot
+	opts.FinalArtifactCheck = func(ctx context.Context, answer string) error {
+		return desktopbridge.ValidateImageDelivery(ctx, workspace, answer)
+	}
 	opts.Sink = lifecycleSink
 	if strings.TrimSpace(opts.StatsSource) == "" {
 		opts.StatsSource = "desktop-tauri"
@@ -188,7 +209,7 @@ func (f *controllerFactory) Open(ctx context.Context, request desktopbridge.Open
 		return nil, errors.Join(err, lifecycleSink.Close())
 	}
 	initializeBridgeApproval(controller, request.SessionID)
-	runtime := &controllerRuntime{controller: controller, sessionID: request.SessionID, lifecycleSink: lifecycleSink, effort: selectedBridgeEffort(opts), terminalEvents: f.events, startTerminal: f.startTerminal, newTerminalManager: f.newTerminalManager, liveCompactRatio: liveCompactRatio}
+	runtime := &controllerRuntime{modelTimings: lifecycleSink.modelTimings, controller: controller, sessionID: request.SessionID, lifecycleSink: lifecycleSink, effort: selectedBridgeEffort(opts), terminalEvents: f.events, startTerminal: f.startTerminal, newTerminalManager: f.newTerminalManager, liveCompactRatio: liveCompactRatio}
 	if err := persistBridgeReasoning(controller, runtime.effort); err != nil {
 		controller.Close()
 		return nil, errors.Join(err, lifecycleSink.Close())
@@ -198,6 +219,7 @@ func (f *controllerFactory) Open(ctx context.Context, request desktopbridge.Open
 }
 
 type bridgeLifecycleSink struct {
+	modelTimings *modelTimingBuffer
 	inner        event.Sink
 	sessionID    string
 	sessionPath  string
@@ -220,6 +242,9 @@ func newBridgeLifecycleSink(inner event.Sink, sessionID string) *bridgeLifecycle
 }
 
 func (s *bridgeLifecycleSink) Emit(input event.Event) {
+	if s.modelTimings != nil && input.Kind == event.ToolResult && (input.Tool.EndedAt > 0 || input.Tool.DurationMs > 0) {
+		s.modelTimings.add(provider.ModelTiming{Stage: "tool_execution", ElapsedUS: input.Tool.DurationMs * 1000})
+	}
 	if s.ownedSource != nil {
 		s.ownedSource.Emit(input)
 	}
@@ -486,6 +511,7 @@ func bridgeSessionPath(sessionDir, sessionID string) (string, error) {
 // controllerRuntime adapts the established controller to the bridge's minimal
 // Runtime surface.
 type controllerRuntime struct {
+	modelTimings        *modelTimingBuffer
 	historyCache        bridgeHistoryCache
 	liveCompactRatio    *liveCompactionSettings
 	effort              string

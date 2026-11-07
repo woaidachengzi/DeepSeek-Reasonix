@@ -95,9 +95,17 @@ func agentKeepPolicy(keep []string) agent.KeepPolicy {
 // read from configuration. Model "" falls back to default_model; MaxSteps 0
 // uses automatic execution; RequireKey fails fast on a missing key.
 type Options struct {
+	FinalArtifactCheck  func(context.Context, string) error
+	ModelTimingObserver func(provider.ModelTiming)
 	// CompactRatioSource lets a desktop host update context maintenance
 	// without rebuilding the controller. The source must be concurrency-safe.
 	CompactRatioSource func() float64
+	// DefaultSystemPromptAddendum is a host presentation preference for the
+	// built-in prompt, applied to model requests without rewriting transcripts.
+	DefaultSystemPromptAddendum string
+	// DefaultTurnPromptAddendum is a short transport-only reminder attached to
+	// the active user request when the built-in system prompt is in use.
+	DefaultTurnPromptAddendum string
 	// ModelSettings supplies an immutable desktop credential-proxy resolver.
 	// The bundle contains virtual tunnel credentials only and stays in memory.
 	ModelSettings *config.ModelRuntimeSettings
@@ -606,6 +614,12 @@ func build(ctx context.Context, opts Options) (*BuildResult, error) {
 		// stay fatal so Reasonix never runs without explicitly configured policy.
 		sink.Emit(event.Event{Kind: event.Notice, Level: event.LevelWarn, Text: err.Error() + "; falling back to inline/default system prompt"})
 		sysPrompt = cfg.InlineSystemPrompt()
+	}
+	defaultSystemPromptAddendum := ""
+	defaultTurnPromptAddendum := ""
+	if sysPrompt == config.DefaultSystemPrompt {
+		defaultSystemPromptAddendum = opts.DefaultSystemPromptAddendum
+		defaultTurnPromptAddendum = opts.DefaultTurnPromptAddendum
 	}
 	// Output style: fold the selected persona/tone block into the base prompt
 	// before language/memory/skills append, so a "replace" style (keep-coding
@@ -1671,6 +1685,11 @@ func build(ctx context.Context, opts Options) (*BuildResult, error) {
 
 	execSess := newObservedSession(sysPrompt)
 	executor := agent.New(execProv, reg, execSess, withCompactionOptions(agent.Options{
+		FinalArtifactCheck:          opts.FinalArtifactCheck,
+		ModelTimingObserver:         opts.ModelTimingObserver,
+		DefaultSystemPromptAddendum: defaultSystemPromptAddendum,
+		DefaultTurnPromptAddendum:   defaultTurnPromptAddendum,
+
 		ImageInput:   imageConfig,
 		MaxSteps:     maxSteps,
 		MaxStepsKey:  opts.MaxStepsKey,
@@ -1742,6 +1761,7 @@ func build(ctx context.Context, opts Options) (*BuildResult, error) {
 			plannerTools.Add(capRuntime.NewFrontend(plannerLedger, plannerAudit))
 		}
 		plannerOpts := withCompactionOptions(agent.Options{
+			ModelTimingObserver:          opts.ModelTimingObserver,
 			ImageInput:                   imageConfig,
 			MaxSteps:                     0,
 			Gate:                         headlessGate,

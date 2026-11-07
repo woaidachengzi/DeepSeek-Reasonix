@@ -3,6 +3,7 @@ import { RefreshCw } from "lucide-react";
 import { useT } from "../lib/i18n";
 import { tauriCapabilityDiagnostics, tauriRuntimeDoctor, type TauriBridgeStatus, type TauriSessionShadowReport } from "../lib/tauriBridge";
 import type { TauriSettingsTab } from "./tauriSettingsNavigation";
+import { TauriModelTimingSettings } from "./TauriModelTimingSettings";
 import { TauriAITraceSettings } from "./TauriAITraceSettings";
 
 const TauriCapabilityDiagnosticsPage = lazy(() => import("../components/DiagnosticsSettingsPage").then(module => ({ default: module.DiagnosticsSettingsPage })));
@@ -54,6 +55,7 @@ export function DiagnosticsSettings({ sessionId, bridgeStatus, catalogAudit, cat
     }
   };
   return <div className="tauri-settings-section tauri-settings-diagnostics">
+    <TauriModelTimingSettings key={`timings:${sessionId ?? ""}`} sessionId={sessionId} />
     <TauriAITraceSettings key={sessionId ?? ""} sessionId={sessionId} />
     <h3>{t("settings.diagnostics.localService")}</h3>
     <div className="tauri-settings-field"><span className="tauri-settings-field-label">{t("settings.diagnostics.bridge")}<small>{t("settings.diagnostics.bridgeHint")}</small></span><span className={`tauri-settings-badge${bridgeStatus?.running ? " is-ready" : ""}`}>{bridgeStatus?.running ? t("settings.diagnostics.bridgeRunning", { protocol: bridgeStatus.protocolVersion ?? "?" }) : t("settings.diagnostics.notConnected")}</span></div>

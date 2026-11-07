@@ -5,7 +5,7 @@
 //
 // Fenced code blocks go through CodeViewer for syntax highlighting; inline
 // code is a styled <code>. Mermaid fences lazy-load the diagram renderer.
-// Links open in the system browser via RichMarkdownLink. Oversized tables
+// Links use RichMarkdownLink for scoped image previews or native openers. Oversized tables
 // virtualize their body rows.
 
 import { lazy, Suspense } from "react";

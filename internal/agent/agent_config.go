@@ -1,18 +1,25 @@
 package agent
 
+import (
+	"context"
+	"reasonix/internal/provider"
+)
+
 // agentConfig is everything New fixes for an Agent's lifetime; nothing writes
 // it afterwards, which agent_config_test.go enforces. Embedded rather than
 // nested so access stays flat, as perTurnState already does. Separating it lets
 // the struct-state ratchet count reachable states instead of size: an immutable
 // field combines with nothing. Anything that changes after New goes on Agent.
 type agentConfig struct {
-	maxSteps           int
-	maxStepsKey        string
-	reasoningByteLimit int
-	maxOutputTokens    int
-	temperature        float64
-	usageSource        string
-	modelRef           string
+	finalArtifactCheck  func(context.Context, string) error
+	modelTimingObserver func(provider.ModelTiming)
+	maxSteps            int
+	maxStepsKey         string
+	reasoningByteLimit  int
+	maxOutputTokens     int
+	temperature         float64
+	usageSource         string
+	modelRef            string
 	// workspaceID is a prompt-cache lineage component, so it must not move
 	// while an agent lives — a change would silently rekey the cache.
 	workspaceID string
@@ -39,6 +46,9 @@ type agentConfig struct {
 	readCoordinatorShadow bool
 	// legacyImplicitFullReads restores the pre-intent read default for rollback.
 	legacyImplicitFullReads bool
+
+	defaultSystemPromptAddendum string
+	defaultTurnPromptAddendum   string
 }
 
 // ReadPipelineOptions carries the internal read-pipeline rollback switches. The

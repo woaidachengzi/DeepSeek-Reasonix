@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 
+	"reasonix/internal/config"
 	"reasonix/internal/provider"
 )
 
@@ -39,6 +40,9 @@ func (a *Agent) normalizeModelRequestMessages(msgs []provider.Message) []provide
 	// ModelMessages intentionally has a zero-copy fast path for clean input.
 	// Detach before removing local metadata from the request-only representation.
 	requestMessages = append([]provider.Message(nil), requestMessages...)
+	if len(requestMessages) > 0 && requestMessages[0].Role == provider.RoleSystem {
+		requestMessages[0].Content = a.withDefaultSystemPromptAddendum(requestMessages[0].Content)
+	}
 	for i := range requestMessages {
 		requestMessages[i].CreatedAt = 0
 		if requestMessages[i].Role == provider.RoleUser {
@@ -46,6 +50,54 @@ func (a *Agent) normalizeModelRequestMessages(msgs []provider.Message) []provide
 		}
 	}
 	return requestMessages
+}
+
+func (a *Agent) withDefaultSystemPromptAddendum(prompt string) string {
+	if a.defaultSystemPromptAddendum == "" {
+		return prompt
+	}
+	if usesDefaultSystemPrompt(prompt) {
+		return prompt + "\n\n" + a.defaultSystemPromptAddendum
+	}
+	return prompt
+}
+
+func usesDefaultSystemPrompt(prompt string) bool {
+	base := strings.TrimPrefix(prompt, config.OfficialDeepSeekV4ProPersona+"\n\n")
+	return base == config.DefaultSystemPrompt || strings.HasPrefix(base, config.DefaultSystemPrompt+"\n\n")
+}
+
+// withDefaultTurnPromptAddendum keeps a host's short delivery preference near
+// the current task even in long conversations. Address the actual authored
+// message by identity, before provider role projection can merge user runs.
+// Compaction uses normalizeModelRequestMessages directly and never receives
+// this turn-only reminder. No messages or roles are inserted into the history.
+func (a *Agent) withDefaultTurnPromptAddendum(msgs []provider.Message) []provider.Message {
+	if a.defaultTurnPromptAddendum == "" || a.turn.userMessageID == "" || len(msgs) == 0 ||
+		msgs[0].Role != provider.RoleSystem || !usesDefaultSystemPrompt(msgs[0].Content) {
+		return msgs
+	}
+	for i := len(msgs) - 1; i > 0; i-- {
+		if msgs[i].ID != a.turn.userMessageID || !IsUserAuthoredTurnMessage(msgs[i]) {
+			continue
+		}
+		out := append([]provider.Message(nil), msgs...)
+		reminder := "\n\n<host-turn-instructions>\n" + a.defaultTurnPromptAddendum + "\n</host-turn-instructions>"
+		// Strip the local trailing execution policy before placing anything
+		// after it; normalizeModelRequestMessages can no longer see it as a
+		// suffix once the request-only reminder is attached.
+		if out[i].ProviderContent != "" {
+			out[i].ProviderContent = reTrailingExecutionPolicy.ReplaceAllString(out[i].ProviderContent, "") + reminder
+		} else {
+			out[i].Content = reTrailingExecutionPolicy.ReplaceAllString(out[i].Content, "") + reminder
+		}
+		return out
+	}
+	return msgs
+}
+
+func (a *Agent) samplingModelRequestMessages(msgs []provider.Message) []provider.Message {
+	return a.normalizeModelRequestMessages(a.withDefaultTurnPromptAddendum(msgs))
 }
 
 func (a *Agent) streamProviderRequest(ctx context.Context, req provider.Request) (<-chan provider.Chunk, error) {
@@ -112,7 +164,7 @@ func (a *Agent) buildSamplingRequest(ctx context.Context, trigger string) (sampl
 	if err != nil {
 		return samplingRequest{}, err
 	}
-	requestMessages := a.normalizeModelRequestMessages(prepared.Messages)
+	requestMessages := a.samplingModelRequestMessages(prepared.Messages)
 	// context.prepare: extensions may rewrite the message copy feeding THIS
 	// request. The session log is never touched — the replacement is
 	// ephemeral, so the next request starts from the unmodified history.

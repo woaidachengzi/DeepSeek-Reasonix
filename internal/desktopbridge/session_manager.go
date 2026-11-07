@@ -46,6 +46,7 @@ type SessionManager interface {
 	History(sessionID string) (HistoryView, error)
 	HistoryBefore(sessionID string, before int) (HistoryView, error)
 	AITrace(sessionID string, detailed bool) (json.RawMessage, error)
+	ModelTimings(sessionID string) (json.RawMessage, error)
 	Steer(sessionID, input string) (SessionView, error)
 	Continue(ctx context.Context, sessionID string) (SessionView, error)
 	Submit(ctx context.Context, sessionID, input string) (SessionView, error)

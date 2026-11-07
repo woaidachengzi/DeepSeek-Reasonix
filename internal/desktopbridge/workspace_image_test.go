@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"reasonix/internal/imagepreview"
 )
 
 func imageFixture(t *testing.T, width, height int) []byte {
@@ -25,6 +27,55 @@ func imageFixture(t *testing.T, width, height int) []byte {
 		t.Fatal(err)
 	}
 	return data.Bytes()
+}
+
+func TestWorkspaceImageLocalSVGPreviewRetainsOwnedRasterBoundary(t *testing.T) {
+	root := t.TempDir()
+	data := []byte(`<svg xmlns="http://www.w3.org/2000/svg" width="100%" viewBox="0 0 2400 1200"><rect width="2400" height="1200" fill="white"/><path d="M 20 900 L 1000 200 L 2300 700" fill="none" stroke="#2563c8" stroke-width="8"/><text x="40" y="60" font-size="36">Chart preview</text></svg>`)
+	path := filepath.Join(root, "chart.svg")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, source := range []string{"chart.svg", path, "file://" + filepath.ToSlash(path)} {
+		view := readWorkspaceImage(root, source)
+		if !imagepreview.LocalSVGAvailable() {
+			if view.URL != "" || view.ErrorCode != "unsupported-type" {
+				t.Fatal("SVG returned without a native renderer")
+			}
+			continue
+		}
+		if view.ErrorCode != "" || view.Filename != "chart.svg" || view.Mime != "image/png" || view.Size != int64(len(data)) {
+			t.Fatalf("unexpected local preview metadata: %+v", view)
+		}
+		payload, ok := strings.CutPrefix(view.URL, "data:image/png;base64,")
+		if !ok {
+			t.Fatal("local SVG was not rasterized")
+		}
+		pixels, err := base64.StdEncoding.DecodeString(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		size, _, err := image.DecodeConfig(bytes.NewReader(pixels))
+		if err != nil || size.Width != 1200 || size.Height != 600 {
+			t.Fatalf("preview lost its bounds or aspect ratio: %+v %v", size, err)
+		}
+	}
+	if got := workspaceImagePixels(data, "chart.svg", int64(len(data)), ""); got.URL != "" || got.ErrorCode != "unsupported-type" {
+		t.Fatal("shared raster decoder admitted raw SVG")
+	}
+	if got := readWorkspaceImage(root, "data:image/svg+xml;base64,"+base64.StdEncoding.EncodeToString(data)); got.URL != "" {
+		t.Fatal("inline SVG bypassed the owned-file requirement")
+	}
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "chart.svg"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "escape")); err != nil {
+		t.Fatal(err)
+	}
+	if got := readWorkspaceImage(root, "escape/chart.svg"); got.URL != "" || got.ErrorCode == "" {
+		t.Fatal("SVG preview escaped its owned workspace")
+	}
 }
 
 func TestWorkspaceImageUsesOwnedRootAndBoundedRasterPixels(t *testing.T) {

@@ -12,9 +12,11 @@ import (
 	_ "image/png"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	_ "golang.org/x/image/webp"
+	"reasonix/internal/imagepreview"
 	"reasonix/internal/tool"
 )
 
@@ -31,6 +33,8 @@ type viewImage struct {
 func init()                    { tool.RegisterBuiltin(viewImage{}) }
 func (viewImage) Name() string { return "view_image" }
 func (viewImage) Description() string {
+	// Platform capabilities are advertised by the desktop host prompt. Keep
+	// the shared tool schema stable across hosts and existing provider caches.
 	return "Read a local PNG, JPEG, GIF, or WebP image by path and return visual content through native vision or the configured image-understanding model. Use this for image paths instead of read_file. Maximum file size: 3 MiB; maximum dimensions: 40 million pixels."
 }
 func (viewImage) Schema() json.RawMessage {
@@ -85,6 +89,15 @@ func (v viewImage) ExecuteWithImages(ctx context.Context, args json.RawMessage) 
 	}
 	if err := ctx.Err(); err != nil {
 		return "", nil, err
+	}
+	if strings.EqualFold(filepath.Ext(rp.Path), ".svg") {
+		data, err = imagepreview.LocalSVG(data)
+		if err != nil {
+			return "", nil, fmt.Errorf("invalid or unsupported SVG preview")
+		}
+		if len(data) > viewImageMaxBytes {
+			return "", nil, fmt.Errorf("image preview exceeds 3 MiB limit")
+		}
 	}
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {

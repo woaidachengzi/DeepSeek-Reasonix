@@ -57,7 +57,17 @@ type aiTraceReport struct {
 }
 
 func (r *controllerRuntime) AITrace(detailed bool) (json.RawMessage, error) {
-	return projectAITrace(r.controller.History(), r.controller.ModelRef(), r.State(), detailed, time.Now())
+	data, err := projectAITrace(r.controller.History(), r.controller.ModelRef(), r.State(), detailed, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	var report map[string]any
+	if err := json.Unmarshal(data, &report); err != nil {
+		return nil, err
+	}
+	report["recentModelTimings"] = r.modelTimings.snapshot()
+	report["modelTimingScope"] = "latest 256 phase samples for this controller; resets on replacement/restart; bytes are serialized HTTP request body length, not token estimates; missing is unknown"
+	return json.Marshal(report)
 }
 
 func projectAITrace(messages []provider.Message, model, state string, detailed bool, now time.Time) (json.RawMessage, error) {
@@ -162,6 +172,15 @@ func aiTraceComputerUse(m provider.Message) json.RawMessage {
 
 func (b *bridgeServer) sessionAITrace(w http.ResponseWriter, r *http.Request) {
 	detail := r.URL.Query().Get("detail")
+	if detail == "timing" {
+		report, err := b.runtimes.ModelTimings(r.PathValue("id"))
+		if err != nil {
+			b.writeRuntimeError(w, err, "unable to read model timings for this session")
+			return
+		}
+		writeJSON(w, http.StatusOK, report)
+		return
+	}
 	if detail != "full" && detail != "compact" {
 		writeProtocolError(w, http.StatusBadRequest, "invalid_request", "choose full or compact AI diagnostics")
 		return

@@ -851,6 +851,17 @@ func (a *Agent) CompactNow(ctx context.Context, instructions string) error {
 
 // Options configures an Agent.
 type Options struct {
+	// Host callbacks are immutable and scoped to this executor.
+	FinalArtifactCheck  func(context.Context, string) error
+	ModelTimingObserver func(provider.ModelTiming)
+
+	// DefaultSystemPromptAddendum augments the built-in system prompt only in
+	// the provider-facing view, including when a saved conversation is resumed.
+	DefaultSystemPromptAddendum string
+	// DefaultTurnPromptAddendum repeats a short host delivery preference beside
+	// the active user request. It is transport-only and never saved in history.
+	DefaultTurnPromptAddendum string
+
 	ImageInput *imageinput.Config
 	MaxSteps   int
 	// MaxStepsKey names the explicit runtime control shown when the MaxSteps guard
@@ -1117,6 +1128,11 @@ func New(prov provider.Provider, tools *tool.Registry, session *Session, opts Op
 			legacyAnchorSafetyGate:  opts.LegacyAnchorSafetyGate,
 			readCoordinatorShadow:   !opts.ReadPipeline.LegacyCoordinator,
 			legacyImplicitFullReads: opts.ReadPipeline.LegacyImplicitFullReads,
+
+			defaultSystemPromptAddendum: opts.DefaultSystemPromptAddendum,
+			defaultTurnPromptAddendum:   opts.DefaultTurnPromptAddendum,
+			finalArtifactCheck:          opts.FinalArtifactCheck,
+			modelTimingObserver:         opts.ModelTimingObserver,
 		},
 		sess: sessionRuntime{
 			conversation: session,
@@ -1243,6 +1259,7 @@ func (a *Agent) run(ctx context.Context, input string) (runErr error) {
 		return err
 	}
 	a.restoreProtocolProjection()
+	ctx = provider.WithAdditionalModelTimingObserver(ctx, a.modelTimingObserver)
 	ctx = a.withProviderCacheSession(ctx)
 	runMaxSteps := a.maxSteps
 	runMaxStepsKey := a.maxStepsKey
@@ -2073,12 +2090,15 @@ func (a *Agent) capturePrefixShape(schemas []provider.ToolSchema) PrefixShape {
 
 func (a *Agent) systemPrompt() string {
 	var b strings.Builder
-	for _, m := range a.sess.conversation.Messages {
+	for i, m := range a.sess.conversation.Messages {
 		if m.Role != provider.RoleSystem {
 			continue
 		}
 		if b.Len() > 0 {
 			b.WriteByte('\n')
+		}
+		if i == 0 {
+			m.Content = a.withDefaultSystemPromptAddendum(m.Content)
 		}
 		b.WriteString(m.Content)
 	}

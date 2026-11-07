@@ -2802,6 +2802,11 @@ impl BridgeSupervisor {
         })
     }
 
+    pub fn model_timings(&self, request: SessionRequest) -> Result<Value, String> {
+        let session_id = session_path_component(&request.session_id)?;
+        self.request_json("GET", &format!("/v1/sessions/{session_id}/ai-trace?detail=timing"), None, None)
+    }
+
     pub fn ai_trace(&self, request: SessionRequest, detailed: bool) -> Result<Value, String> {
         let session_id = session_path_component(&request.session_id)?;
         let detail = if detailed { "full" } else { "compact" };

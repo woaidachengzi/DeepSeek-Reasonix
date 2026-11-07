@@ -6099,6 +6099,13 @@ button.reasoning-summary:focus-visible {
   user-select: none;
 }
 
+.mermaid-diagram:not(.mermaid-diagram--fullscreen) .mermaid-diagram__preview:has(> svg[aria-roledescription="xychart"]) {
+  aspect-ratio: 660 / 350;
+  height: auto;
+  min-height: 200px;
+  max-height: 400px;
+}
+
 :root[data-theme="dark"] .mermaid-diagram__preview {
   background: #111319;
 }

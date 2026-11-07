@@ -16,6 +16,8 @@ import (
 	"runtime"
 	"strings"
 
+	"reasonix/internal/imagepreview"
+
 	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 )
@@ -180,6 +182,13 @@ func ReadWorkspaceImageFromRoot(root *os.Root, source string, aliases ...string)
 	data, err := io.ReadAll(io.LimitReader(f, workspaceImageMaxBytes+1))
 	if err != nil || len(data) == 0 || len(data) > workspaceImageMaxBytes {
 		return fail("too-large")
+	}
+	if strings.EqualFold(filepath.Ext(path), ".svg") {
+		preview, err := imagepreview.LocalSVG(data)
+		if err != nil {
+			return fail("unsupported-type")
+		}
+		return workspaceImagePixels(preview, filepath.Base(path), opened.Size(), "png")
 	}
 	return workspaceImagePixels(data, filepath.Base(path), opened.Size(), "")
 }

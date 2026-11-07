@@ -37,7 +37,7 @@ func (f *controllerFactory) Rebuild(ctx context.Context, previous desktopbridge.
 	// The boot layer migrates posture and grants; host prompt wiring belongs
 	// to the replacement controller and must be reinstalled.
 	result.Controller.EnableInteractiveApproval()
-	next := &controllerRuntime{controller: result.Controller, sessionID: request.SessionID, lifecycleSink: sink, effort: selectedBridgeEffort(opts), terminalEvents: f.events, replacementRollback: undo, liveCompactRatio: liveCompactRatio}
+	next := &controllerRuntime{modelTimings: sink.modelTimings, controller: result.Controller, sessionID: request.SessionID, lifecycleSink: sink, effort: selectedBridgeEffort(opts), terminalEvents: f.events, replacementRollback: undo, liveCompactRatio: liveCompactRatio}
 	next.startTurnSnapshotMonitor()
 	return next, nil
 }

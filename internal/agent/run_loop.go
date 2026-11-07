@@ -155,6 +155,7 @@ func (a *Agent) beginRunTurn(ctx context.Context, input string, pinned pinnedRev
 		Images: userImages(ctx), VisionSummary: VisionSummaryFromContext(ctx), CreatedAt: userCreatedAt,
 	}
 	a.appendPinnedRevisionAndUser(ctx, pinned, userMessage)
+	a.turn.userMessageID = userMessage.ID
 	if IsUserAuthoredTurnMessage(userMessage) {
 		a.svc.sink.Emit(event.Event{Kind: event.UserMessageAdmitted, MessageID: userMessage.ID})
 	} else if userMessage.Origin == provider.MessageOriginHost {
@@ -442,6 +443,20 @@ func (a *Agent) handleFinalResponse(ctx context.Context, state *turnRuntime, tex
 	}
 	if !hasVisibleFinalAnswer(text) {
 		return a.recoverNoDeliverable(ctx, state, reasoning, usage)
+	}
+	if a.finalArtifactCheck != nil {
+		if checkErr := a.finalArtifactCheck(ctx, text); checkErr != nil {
+			a.contextManager().ObserveUsage(usage)
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			if state.artifactRepairAttempted {
+				return false, fmt.Errorf("artifact delivery failed after one repair; correct the image references or explain the preview limitation: %w", checkErr)
+			}
+			state.artifactRepairAttempted = true
+			a.sess.conversation.Add(HostGeneratedUserMessage("Artifact delivery check failed: " + checkErr.Error() + ". Repair the local image references and verify the files, or remove the invalid preview and explain the concrete limitation. Do not claim the broken artifact was delivered."))
+			return true, nil
+		}
 	}
 	if a.hostContinuationEnabled(ctx) && state.executorHandoff && !state.usedAnyTool && state.terminal.handoffNudges < maxExecutorHandoffNudges && shouldNudgeExecutorHandoff(state.input, text) {
 		state.terminal.handoffNudges++

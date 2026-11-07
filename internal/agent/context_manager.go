@@ -349,7 +349,7 @@ func (a *Agent) estimatedVisibleRequestTokens(visible []provider.Message) int {
 	if a == nil {
 		return 0
 	}
-	msgs := a.normalizeModelRequestMessages(visible)
+	msgs := a.samplingModelRequestMessages(visible)
 	tools := a.providerToolSchemas()
 	return a.estimatedRequestTokens(provider.Request{
 		Messages:    msgs,

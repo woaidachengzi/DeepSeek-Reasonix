@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 
@@ -15,6 +16,10 @@ type aiTraceRuntime struct{ *fakeRuntime }
 
 func (r *aiTraceRuntime) AITrace(detailed bool) (json.RawMessage, error) {
 	return json.Marshal(map[string]any{"path": r.path, "detailed": detailed})
+}
+
+func (r *aiTraceRuntime) ModelTimings() (json.RawMessage, error) {
+	return json.Marshal(map[string]any{"owner": r.path})
 }
 
 func TestAITraceUsesExactBackgroundOwner(t *testing.T) {
@@ -28,6 +33,11 @@ func TestAITraceUsesExactBackgroundOwner(t *testing.T) {
 		}
 	}
 	for _, id := range []string{"first", "second"} {
+
+		timings, timingErr := pool.ModelTimings(id)
+		if timingErr != nil || !strings.Contains(string(timings), "/tmp/"+id) {
+			t.Fatalf("timings use wrong owner: %s %v", timings, timingErr)
+		}
 		report, err := pool.AITrace(id, true)
 		if err != nil {
 			t.Fatal(err)
@@ -41,6 +51,9 @@ func TestAITraceUsesExactBackgroundOwner(t *testing.T) {
 	}
 	if _, err := pool.AITrace("unknown", true); !errors.Is(err, ErrSessionNotFound) {
 		t.Fatal("unknown owner", err)
+	}
+	if _, err := pool.ModelTimings("unknown"); !errors.Is(err, ErrSessionNotFound) {
+		t.Fatal("unknown timing owner", err)
 	}
 }
 

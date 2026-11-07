@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { AlertCircle, Code2, Maximize2, Minimize2, Play, RotateCcw, ZoomIn, ZoomOut } from "lucide-react";
 import { CopyButton } from "./CopyButton";
 import { createMermaidPanZoom, type MermaidPanZoomInstance, type MermaidPanZoomOptions } from "./mermaidPanZoom";
+import { mermaidXYChartTheme, prepareMermaidXYChart } from "./mermaidXYChart";
 import { openExternal } from "../lib/externalLinks";
 import { writeClipboardText } from "../lib/clipboard";
 import { useToast } from "../lib/toast";
@@ -149,7 +150,15 @@ function mermaidConfigForTheme(theme: MermaidThemeName) {
     maxTextSize: MAX_TEXT_SIZE,
     fontFamily: "ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
     flowchart: { htmlLabels: false },
-    themeVariables: mermaidThemeVariables(theme),
+    xyChart: {
+      width: 660,
+      height: 350,
+      titleFontSize: 18,
+      titlePadding: 14,
+      xAxis: { labelFontSize: 13, tickLength: 4, tickWidth: 1, axisLineWidth: 1 },
+      yAxis: { labelFontSize: 13, tickLength: 4, tickWidth: 1, axisLineWidth: 1 },
+    },
+    themeVariables: { ...mermaidThemeVariables(theme), xyChart: mermaidXYChartTheme(theme === "dark") },
   };
 }
 
@@ -383,9 +392,18 @@ const MermaidDiagram = memo(function MermaidDiagram({ definition }: MermaidDiagr
     let cancelled = false;
     let raf = 0;
     let syncRaf = 0;
+    let labelsRaf = 0;
     let resizeObserver: ResizeObserver | null = null;
     let instance: PanZoomInstance | null = null;
+    let layoutChartLabels: (() => void) | undefined;
 
+    const queueLabelLayout = () => {
+      if (labelsRaf) return;
+      labelsRaf = window.requestAnimationFrame(() => {
+        labelsRaf = 0;
+        if (!cancelled && panZoomRef.current === instance) layoutChartLabels?.();
+      });
+    };
     const queueSync = () => {
       if (syncRaf) window.cancelAnimationFrame(syncRaf);
       let attempts = 0;
@@ -393,7 +411,9 @@ const MermaidDiagram = memo(function MermaidDiagram({ definition }: MermaidDiagr
         syncRaf = 0;
         if (cancelled || panZoomRef.current !== instance) return;
         attempts += 1;
-        if (!safelySyncPanZoom(instance, container) && attempts < 4) {
+        if (safelySyncPanZoom(instance, container)) {
+          layoutChartLabels?.();
+        } else if (attempts < 4) {
           syncRaf = window.requestAnimationFrame(sync);
         }
       };
@@ -413,10 +433,12 @@ const MermaidDiagram = memo(function MermaidDiagram({ definition }: MermaidDiagr
 
         destroyPanZoom(panZoomRef.current);
         try {
+          layoutChartLabels = prepareMermaidXYChart(svg, theme === "dark");
           instance = factory(svg, {
             minZoom: MIN_ZOOM,
             maxZoom: MAX_ZOOM,
             zoomScaleSensitivity: 0.3,
+            onTransform: queueLabelLayout,
           });
           panZoomRef.current = instance;
           queueSync();
@@ -435,11 +457,12 @@ const MermaidDiagram = memo(function MermaidDiagram({ definition }: MermaidDiagr
       cancelled = true;
       if (raf) window.cancelAnimationFrame(raf);
       if (syncRaf) window.cancelAnimationFrame(syncRaf);
+      if (labelsRaf) window.cancelAnimationFrame(labelsRaf);
       resizeObserver?.disconnect();
       if (panZoomRef.current === instance) panZoomRef.current = null;
       destroyPanZoom(instance);
     };
-  }, [state, tab, fullscreen]);
+  }, [state, tab, fullscreen, theme]);
 
   useEffect(() => {
     if (!fullscreen) return;

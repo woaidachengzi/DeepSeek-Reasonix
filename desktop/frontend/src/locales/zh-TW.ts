@@ -724,6 +724,8 @@ export const zhTW: Record<DictKey, string> = {
   "imageViewer.clickToPreview": "點擊查看大圖",
   "imageViewer.closePreview": "關閉預覽",
   "imageViewer.title": "圖片預覽",
+  "imageViewer.previewImage": "預覽圖片",
+  "imageViewer.openFailed": "圖片預覽失敗，請確認檔案仍可存取，或按右鍵選擇其他開啟方式。",
   "composer.imageInputUnsupported": "目前模型不會直接接收圖片。請在設定中配置圖片理解模型，或切換到支援圖片的模型；也可讓 OCR/識圖 MCP 工具讀取附件路徑。",
   "composer.imageInputUnsupportedDeepSeek": "目前模型不會直接接收圖片。請在設定中配置圖片理解模型，或切換到支援圖片的模型；也可讓 OCR/識圖 MCP 工具讀取附件路徑。",
   "composer.contextItems": "上下文項目",

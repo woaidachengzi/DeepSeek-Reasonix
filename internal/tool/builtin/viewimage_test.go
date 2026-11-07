@@ -9,10 +9,36 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"reasonix/internal/imagepreview"
 	"reasonix/internal/tool"
 	"strings"
 	"testing"
 )
+
+func TestViewImageUsesNativeLocalSVGPreview(t *testing.T) {
+	dir := t.TempDir()
+	const chart = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 320"><rect width="640" height="320" fill="white"/><polyline points="20,280 200,100 400,180 620,40" fill="none" stroke="#2563c8" stroke-width="3"/></svg>`
+	if err := os.WriteFile(filepath.Join(dir, "chart.svg"), []byte(chart), 0600); err != nil {
+		t.Fatal(err)
+	}
+	reader := viewImage{workDir: dir}
+	out, images, err := reader.ExecuteWithImages(context.Background(), argsJSON(t, map[string]any{"path": "chart.svg"}))
+	if !imagepreview.LocalSVGAvailable() {
+		if err == nil || len(images) != 0 {
+			t.Fatal("SVG returned without a supported native renderer")
+		}
+		return
+	}
+	if err != nil || !strings.Contains(out, "640x320") || len(images) != 1 || !strings.HasPrefix(images[0], "data:image/png;base64,") {
+		t.Fatalf("unexpected SVG inspection result: %s %v", out, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "unsafe.svg"), []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" onload="alert(1)"><rect width="20" height="20"/></svg>`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, images, err := reader.ExecuteWithImages(context.Background(), argsJSON(t, map[string]any{"path": "unsafe.svg"})); err == nil || len(images) != 0 {
+		t.Fatal("active SVG was admitted for model inspection")
+	}
+}
 
 func TestViewImageWorkspaceAndConfinement(t *testing.T) {
 	dir := t.TempDir()
