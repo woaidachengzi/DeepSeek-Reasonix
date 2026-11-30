@@ -659,6 +659,38 @@ pub struct BridgeSessionBalanceResponse {
     pub balance: Option<BridgeSessionBalanceView>,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RunningWorkKind {
+    Job,
+    Subagent,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RunningWorkStatus {
+    Queued,
+    Running,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeRunningWorkItem {
+    id: String,
+    kind: RunningWorkKind,
+    label: String,
+    status: RunningWorkStatus,
+    started_at: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BridgeRunningWorkResponse {
+    protocol_version: u64,
+    session_id: String,
+    items: Vec<BridgeRunningWorkItem>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BridgeHistory {
@@ -2748,6 +2780,20 @@ impl BridgeSupervisor {
             None,
             None,
         )?)
+    }
+
+    pub fn running_work(
+        &self,
+        request: SessionRequest,
+    ) -> Result<Vec<BridgeRunningWorkItem>, String> {
+        let session_id = session_path_component(&request.session_id)?;
+        let path = format!("/v1/sessions/{session_id}/running-work");
+        let response = self.request_json("GET", &path, None, None)?;
+        let work: BridgeRunningWorkResponse = serde_json::from_value(response).map_err(display_error)?;
+        if work.protocol_version != u64::from(PROTOCOL_VERSION) || work.session_id != session_id {
+            return Err("invalid running work owner".into());
+        }
+        Ok(work.items)
     }
 
     pub fn apply_session_settings(&self, request: SessionRequest) -> Result<BridgeSession, String> {

@@ -725,9 +725,17 @@ func (t *TaskTool) RunProfileSpec(ctx context.Context, spec ProfileExecSpec) (re
 	}
 
 	modelRef, effortRef := spec.Worker.Model, spec.Worker.Effort
+	parentSession := spec.Context.parentSession(ctx)
+	continueFrom, forkFrom := strings.TrimSpace(spec.Context.ContinueFrom), strings.TrimSpace(spec.Context.ForkFrom)
+	if !spec.Context.Ephemeral && parentSession != "" && (continueFrom == "" || forkFrom == "") {
+		effortRef, err = t.transcripts.ContinuationEffort(firstNonEmpty(continueFrom, forkFrom), modelRef, effortRef)
+		if err != nil {
+			return "", err
+		}
+	}
 	usageModelRef := t.usageModelRef(modelRef, effortRef)
 	parentID, parentSink, _, _ := CallContext(ctx)
-	run, err := t.prepareTranscriptRunWithPrompt(ctx, subReg, modelRef, effortRef, spec.Context.parentSession(ctx), parentID, spec.Context.ContinueFrom, spec.Context.ForkFrom, spec.Worker.SystemPrompt, spec.Worker.Kind, spec.Worker.Name, spec.Context.Ephemeral)
+	run, err := t.prepareTranscriptRunWithPrompt(ctx, subReg, modelRef, effortRef, parentSession, parentID, continueFrom, forkFrom, spec.Worker.SystemPrompt, spec.Worker.Kind, spec.Worker.Name, spec.Context.Ephemeral)
 	if err != nil {
 		return "", err
 	}

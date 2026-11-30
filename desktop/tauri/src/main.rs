@@ -144,6 +144,7 @@ use bridge::{
     BridgeRemoteBrowseRequest, BridgeRemoteBrowseResponse, BridgeRemoteDisconnectRequest,
     BridgeRemoteDisconnectResponse, BridgeRemoteFilePreviewRequest,
     BridgeRemoteFilePreviewResponse, BridgeRemoteFileSaveRequest, BridgeRemoteFileSaveResponse,
+    BridgeRunningWorkItem,
     BridgeSession, BridgeSessionBalanceResponse, BridgeSessionHeadSwitchResponse,
     BridgeSessionHeadsResponse, BridgeSetAgentPreferenceRequest, BridgeSetDefaultModelRequest,
     BridgeSetModelRoleRequest, BridgeSetSessionModelRequest, BridgeSnapshot, BridgeStatus,
@@ -813,6 +814,16 @@ fn bridge_live_sessions(
     supervisor: State<'_, BridgeSupervisor>,
 ) -> Result<live_sessions::BridgeLiveSessions, String> {
     supervisor.live_sessions()
+}
+
+#[tauri::command]
+async fn bridge_running_work(
+    app: tauri::AppHandle,
+    request: SessionRequest,
+) -> Result<Vec<BridgeRunningWorkItem>, String> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<BridgeSupervisor>().running_work(request))
+        .await
+        .map_err(|_| "running work request interrupted".to_string())?
 }
 
 #[tauri::command]
@@ -4717,6 +4728,7 @@ fn main() {
             resolve_mcp_marketplace,
             bridge_session_snapshot,
             bridge_live_sessions,
+            bridge_running_work,
             bridge_session_balance,
             bridge_session_history,
             bridge_session_previews,

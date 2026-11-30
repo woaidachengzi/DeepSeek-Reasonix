@@ -6,7 +6,7 @@
 import { readFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolveBuildRunner, resolveBuildTarget, resolveBundleDirectory } from "./tauri-build-target.mjs";
+import { resolveBridgeGoToolchain, resolveBuildRunner, resolveBuildTarget, resolveBundleDirectory } from "./tauri-build-target.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const scriptSource = readFileSync(resolve(__dirname, "tauri-build.mjs"), "utf8");
@@ -81,6 +81,13 @@ contains(scriptSource, 'sidecarDirectory', "sidecar is placed in binaries/ direc
 
 // The bridge binary is built from the root module, not desktop/.
 contains(scriptSource, './cmd/reasonix-desktop-bridge', "go build targets the correct package");
+
+console.log("\ntauri-build contract — patched bridge toolchain");
+const goModule = "module reasonix\n\ngo 1.26.0\n\ntoolchain go1.26.11\n";
+for (const [selected, expected] of [["1.26.10", "1.26.11"], ["1.26.11", "1.26.11"], ["1.27.3", "1.27.4"], ["1.27.5", "1.27.5"]]) {
+  eq(resolveBridgeGoToolchain(`go version go${selected} darwin/arm64\n`, goModule), `go${expected}`, `Go ${selected} selects patched ${expected}`);
+}
+contains(scriptSource, 'GOTOOLCHAIN: goToolchain', "bridge build explicitly uses the selected Go patch");
 
 // ---------------------------------------------------------------------------
 // Contract 4: Cross-compilation guard

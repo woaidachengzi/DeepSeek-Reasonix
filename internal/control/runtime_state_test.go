@@ -3,12 +3,15 @@ package control
 import (
 	"context"
 	"errors"
+	"io"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"reasonix/internal/event"
+	"reasonix/internal/jobs"
 )
 
 type runtimeStateTestSink struct {
@@ -51,6 +54,61 @@ func assertRuntimeStateSameVersion(t *testing.T, published, current event.Runtim
 	if published.RuntimeEpoch == current.RuntimeEpoch && published.Revision == current.Revision && published != current {
 		t.Fatalf("same runtime version has different contents: published=%+v current=%+v", published, current)
 	}
+}
+
+func TestObserveJobsFollowsControllerSessionBinding(t *testing.T) {
+	isolateControlConfigHome(t)
+	dir := t.TempDir()
+	manager := jobs.NewManager(event.Discard)
+	controller := New(Options{Jobs: manager, SessionDir: dir, Sink: event.Discard})
+	defer controller.Close()
+	controller.SetSessionPath(filepath.Join(dir, "a.jsonl"))
+	changes := make(chan []jobs.View, 4)
+	resume := make(chan struct{}, 2)
+	pauses := 2
+	stop := controller.ObserveJobs(func() {
+		changes <- controller.Jobs()
+		if pauses > 0 {
+			pauses--
+			<-resume
+		}
+	})
+	defer stop()
+	defer close(resume)
+	start := func(session, label string) *jobs.Job {
+		return manager.StartForSession(session, "bash", label, func(ctx context.Context, _ io.Writer) (string, error) {
+			<-ctx.Done()
+			return "", ctx.Err()
+		})
+	}
+	nextChange := func() []jobs.View {
+		t.Helper()
+		select {
+		case views := <-changes:
+			return views
+		case <-time.After(5 * time.Second):
+			t.Fatal("job observer did not invalidate the bound session")
+			return nil
+		}
+	}
+	wantChange := func(job *jobs.Job) {
+		t.Helper()
+		if views := nextChange(); len(views) != 1 || views[0].ID != job.ID {
+			t.Fatalf("running jobs = %+v, want %s", views, job.ID)
+		}
+	}
+	wantChange(start("a", "original job"))
+	controller.SetSessionPath(filepath.Join(dir, "b.jsonl"))
+	resume <- struct{}{}
+	if views := nextChange(); len(views) != 0 {
+		t.Fatalf("rebinding retained old jobs: %+v", views)
+	}
+	current := start("b", "newly bound job")
+	// The binding callback still holds the dispatcher. This last event must not
+	// overwrite B's pending invalidation even though A shares the job manager.
+	start("a", "late old-session job")
+	resume <- struct{}{}
+	wantChange(current)
 }
 
 func TestRuntimeStateSnapshotFinishingAndFinalPublication(t *testing.T) {

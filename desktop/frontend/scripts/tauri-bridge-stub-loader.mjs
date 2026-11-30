@@ -512,6 +512,12 @@ export function tauriLiveSessions() {
   return globalThis.__liveInventoryGate ? globalThis.__liveInventoryGate.then(() => ({ protocolVersion:1,selectedSessionId:"",sessions })) : Promise.resolve({ protocolVersion:1,selectedSessionId:"",sessions });
 }
 
+export function tauriRunningWork(sessionId) {
+  record("bridge_running_work", { sessionId });
+  if (globalThis.__runningWorkError) return Promise.reject(new Error("running work unavailable"));
+  return Promise.resolve(structuredClone(globalThis.__runningWork?.[sessionId] ?? []));
+}
+
 export function tauriSessionBalance(sessionId) {
   record("bridge_session_balance", { sessionId });
   return Promise.resolve({ protocolVersion: 1, balance: null });

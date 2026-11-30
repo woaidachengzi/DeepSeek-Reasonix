@@ -1009,7 +1009,7 @@ func build(ctx context.Context, opts Options) (*BuildResult, error) {
 	// sub-agents inherit the full tool set (minus `task` itself, to keep
 	// nesting out of the picture). It registers into the same reg the
 	// executor uses, so the model surfaces it like any other tool.
-	resolveSubagentProvider := func(modelRef, effort string) (provider.Provider, *provider.Pricing, int, error) {
+	resolveWorkerProvider := func(modelRef, effort string, inheritEffort bool) (provider.Provider, *provider.Pricing, int, error) {
 		me := *entry
 		selectedRef := modelRefFromEntry(entry)
 		if strings.TrimSpace(modelRef) != "" {
@@ -1022,6 +1022,9 @@ func build(ctx context.Context, opts Options) (*BuildResult, error) {
 			} else {
 				return nil, nil, 0, fmt.Errorf("unknown model %q", modelRef)
 			}
+		}
+		if inheritEffort && strings.TrimSpace(effort) == "" {
+			effort = inheritedSubagentEffort(entry, &me)
 		}
 		var effortOverride *string
 		if strings.TrimSpace(effort) != "" {
@@ -1044,8 +1047,11 @@ func build(ctx context.Context, opts Options) (*BuildResult, error) {
 		}
 		return p, me.Price, me.ContextWindow, nil
 	}
+	resolveSubagentProvider := func(modelRef, effort string) (provider.Provider, *provider.Pricing, int, error) {
+		return resolveWorkerProvider(modelRef, effort, true)
+	}
 	subagentIdentity := func(modelRef, effort string) (string, string) {
-		return subagentEffectiveIdentity(cfg, opts.ProviderResolver, modelName, entry, modelRef, effort)
+		return subagentEffectiveIdentity(cfg, effectiveResolver, modelName, entry, modelRef, effort)
 	}
 	taskModel := firstNonEmpty(cfg.Agent.SubagentModels["task"], cfg.Agent.SubagentModel)
 	taskEffort := firstNonEmpty(cfg.Agent.SubagentEfforts["task"], cfg.Agent.SubagentEffort)
@@ -1351,6 +1357,18 @@ func build(ctx context.Context, opts Options) (*BuildResult, error) {
 		prov, price, ctxWin := execProv, entry.Price, entry.ContextWindow
 		modelRef := subagentModelRef(cfg, sk)
 		effortRef := subagentEffortRef(cfg, sk)
+		continueFrom := strings.TrimSpace(runOpts.ContinueFrom)
+		legacyForkFrom := strings.TrimSpace(runOpts.ForkFrom)
+		if continueFrom != "" && legacyForkFrom != "" {
+			return "", fmt.Errorf("continue_from and fork_from are mutually exclusive; pass only continue_from")
+		}
+		parentSession := agent.ParentSession(sctx)
+		if parentSession != "" {
+			effortRef, err = subagentStore.ContinuationEffort(firstNonEmpty(continueFrom, legacyForkFrom), modelRef, effortRef)
+			if err != nil {
+				return "", err
+			}
+		}
 		if modelRef != "" || effortRef != "" {
 			p, pr, cw, err := resolveSubagentProvider(modelRef, effortRef)
 			if err != nil {
@@ -1375,16 +1393,10 @@ func build(ctx context.Context, opts Options) (*BuildResult, error) {
 		case "review", "security-review", "security_review":
 			agent.AttachReviewReportTool(subReg)
 		}
-		continueFrom := strings.TrimSpace(runOpts.ContinueFrom)
-		legacyForkFrom := strings.TrimSpace(runOpts.ForkFrom)
-		if continueFrom != "" && legacyForkFrom != "" {
-			return "", fmt.Errorf("continue_from and fork_from are mutually exclusive; pass only continue_from")
-		}
 		parentID, parentSink, _, _ := agent.CallContext(sctx)
 		if runOpts.HostInitiated {
 			parentID = ""
 		}
-		parentSession := agent.ParentSession(sctx)
 		var run *agent.SubagentRun
 		if subagentStore == nil || parentSession == "" {
 			// Headless runs (e.g. `reasonix run`) have no persistent session to
@@ -1960,7 +1972,7 @@ func build(ctx context.Context, opts Options) (*BuildResult, error) {
 	var router *capability.SemanticRouter
 	if modelRef := strings.TrimSpace(cfg.Agent.SubagentModels["capability-router"]); modelRef != "" {
 		effortRef := strings.TrimSpace(cfg.Agent.SubagentEfforts["capability-router"])
-		if p, price, _, err := resolveSubagentProvider(modelRef, effortRef); err == nil && p != nil {
+		if p, price, _, err := resolveWorkerProvider(modelRef, effortRef, false); err == nil && p != nil {
 			usageModelRef, _ := subagentIdentity(modelRef, effortRef)
 			router = &capability.SemanticRouter{Provider: p, Sink: sink, Model: usageModelRef, Pricing: price, QuoteContext: quoteCtx, Audit: capAudit}
 		}
@@ -2458,6 +2470,17 @@ func newSubagentStore(sessionDir string, parentLive func(sessionPath string) boo
 	return store, nil
 }
 
+func inheritedSubagentEffort(parent, child *config.ProviderEntry) string {
+	effort := config.EffectiveEffort(parent)
+	if strings.TrimSpace(child.Effort) != "" {
+		return ""
+	}
+	if normalized, err := config.NormalizeEffort(child, effort); err == nil {
+		return normalized
+	}
+	return ""
+}
+
 func subagentEffectiveIdentity(cfg *config.Config, resolver provider.Resolver, baseModelRef string, base *config.ProviderEntry, modelRef, effort string) (string, string) {
 	var entry config.ProviderEntry
 	if base != nil {
@@ -2491,7 +2514,11 @@ func subagentEffectiveIdentity(cfg *config.Config, resolver provider.Resolver, b
 			}
 		}
 	}
-	if rawEffort := strings.TrimSpace(effort); rawEffort != "" {
+	rawEffort := strings.TrimSpace(effort)
+	if explicit && rawEffort == "" {
+		rawEffort = inheritedSubagentEffort(base, &entry)
+	}
+	if rawEffort != "" {
 		if normalized, err := config.NormalizeEffort(&entry, rawEffort); err == nil {
 			entry.Effort = normalized
 		} else {

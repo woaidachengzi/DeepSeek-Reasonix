@@ -16,6 +16,90 @@ import (
 	"reasonix/internal/provider"
 )
 
+func TestTaskReasoningUsesSessionEffortWhenChildSupportsIt(t *testing.T) {
+	isolateConfigHome(t)
+	root := robustTempDir(t)
+	t.Chdir(root)
+	type request struct {
+		Model    string `json:"model"`
+		Effort   string `json:"reasoning_effort"`
+		Messages []struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	requests := make(chan request, 16)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req request
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		requests <- req
+		w.Header().Set("Content-Type", "text/event-stream")
+		last := req.Messages[len(req.Messages)-1]
+		if req.Model == "parent" && last.Role != "tool" && !strings.Contains(string(last.Content), "answer the delegated task") {
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"child-task\",\"type\":\"function\",\"function\":{\"name\":\"task\",\"arguments\":\"{\\\"prompt\\\":\\\"answer the delegated task\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n")
+			return
+		}
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"delegation completed\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer server.Close()
+
+	cfg := config.Default()
+	cfg.DefaultModel = "p/parent"
+	t.Setenv("SUBAGENT_EFFORT_TEST_KEY", "fixture-key")
+	cfg.Providers = []config.ProviderEntry{
+		{Name: "p", Kind: "openai", BaseURL: server.URL, Model: "parent", APIKeyEnv: "SUBAGENT_EFFORT_TEST_KEY", SupportedEfforts: []string{"low", "high"}, DefaultEffort: "low"},
+		{Name: "q", Kind: "openai", BaseURL: server.URL, Model: "child", APIKeyEnv: "SUBAGENT_EFFORT_TEST_KEY", SupportedEfforts: []string{"low", "high"}, DefaultEffort: "low"},
+		{Name: "r", Kind: "openai", BaseURL: server.URL, Model: "limited-child", APIKeyEnv: "SUBAGENT_EFFORT_TEST_KEY", SupportedEfforts: []string{"low"}, DefaultEffort: "low"},
+		{Name: "s", Kind: "openai", BaseURL: server.URL, Model: "configured-child", APIKeyEnv: "SUBAGENT_EFFORT_TEST_KEY", SupportedEfforts: []string{"low", "high"}, DefaultEffort: "high", Effort: "low"},
+	}
+	for _, tc := range []struct {
+		name, childRef, childModel, childEffort, want string
+	}{
+		{"same model", "", "parent", "", "high"},
+		{"supported by another model", "q/child", "child", "", "high"},
+		{"unsupported by another model", "r/limited-child", "limited-child", "", "low"},
+		{"explicit child override", "q/child", "child", "low", "low"},
+		{"explicit child auto", "q/child", "child", "auto", "low"},
+		{"configured child effort", "s/configured-child", "configured-child", "", "low"},
+		{"task override of configured child effort", "s/configured-child", "configured-child", "high", "high"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				for len(requests) > 0 {
+					<-requests
+				}
+			}()
+			cfg.Agent.SubagentModel, cfg.Agent.SubagentEffort = tc.childRef, tc.childEffort
+			if err := cfg.SaveTo(config.UserConfigPath()); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			effort := "high"
+			ctrl, err := Build(ctx, Options{WorkspaceRoot: root, EffortOverride: &effort, Sink: event.Discard})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ctrl.Close()
+			if err := ctrl.Run(ctx, "delegate this task"); err != nil {
+				t.Fatal(err)
+			}
+			if len(requests) != 3 {
+				t.Fatalf("got %d requests, want parent, child, parent", len(requests))
+			}
+			for i, want := range []struct{ model, effort string }{{"parent", "high"}, {tc.childModel, tc.want}, {"parent", "high"}} {
+				got := <-requests
+				if got.Model != want.model || got.Effort != want.effort {
+					t.Errorf("request %d = %s/%s, want %s/%s", i, got.Model, got.Effort, want.model, want.effort)
+				}
+			}
+		})
+	}
+}
+
 func TestModelSettingsChildCreatedAfterSaveInheritsAcceptedRunSnapshot(t *testing.T) {
 	isolateConfigHome(t)
 	root := robustTempDir(t)

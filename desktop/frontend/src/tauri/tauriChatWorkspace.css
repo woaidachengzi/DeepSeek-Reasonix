@@ -230,11 +230,11 @@
 .tauri-project-group__select .tauri-project-group__unavailable { flex: 0 0 auto; color: #e5a65b; font-size: 9px; }
 .tauri-project-group__select .tauri-project-group__unloaded { flex: 0 0 auto; color: var(--fg-faint); font-size: 9px; }
 .tauri-project-group__new { display: grid; width: 27px; height: 27px; flex: 0 0 auto; place-items: center; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--fg-faint); }
-.tauri-project-group__new, .tauri-project-group__rename { opacity: 0; }
+.tauri-project-group__new, .tauri-project-group__rename { opacity: 0; pointer-events: none; }
 .tauri-project-group__heading:hover .tauri-project-group__new,
 .tauri-project-group__heading:hover .tauri-project-group__rename,
 .tauri-project-group__heading:focus-within .tauri-project-group__new,
-.tauri-project-group__heading:focus-within .tauri-project-group__rename { opacity: 1; }
+.tauri-project-group__heading:focus-within .tauri-project-group__rename { opacity: 1; pointer-events: auto; }
 .tauri-project-group__new:hover:not(:disabled) { border-color: var(--border-soft); background: var(--surface); color: var(--fg); }
 .tauri-project-group__new:disabled { opacity: .35; }
 .tauri-project-group__rename { display: grid; width: 24px; height: 24px; flex: 0 0 auto; place-items: center; padding: 0; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--fg-faint); }
@@ -292,10 +292,11 @@
   background: transparent;
   color: var(--fg-faint) !important;
   opacity: 0;
+  pointer-events: none;
 }
 .tauri-session-row:hover .tauri-sidebar__session, .tauri-session-row:focus-within .tauri-sidebar__session { padding-right: 34px; }
-.tauri-session-row:focus-within .tauri-session-row__delete, .tauri-session-row:focus-within .tauri-session-row__archive { opacity: 1; }
-.tauri-session-row:hover .tauri-session-row__delete, .tauri-session-row__delete:focus-visible, .tauri-session-row:hover .tauri-session-row__archive, .tauri-session-row__archive:focus-visible { border-color: var(--border-soft); background: var(--surface); color: var(--fg) !important; opacity: 1; }
+.tauri-session-row:is(:hover, :focus-within) :is(.tauri-session-row__delete, .tauri-session-row__archive) { opacity: 1; pointer-events: auto; }
+.tauri-session-row:hover .tauri-session-row__delete, .tauri-session-row__delete:focus-visible, .tauri-session-row:hover .tauri-session-row__archive, .tauri-session-row__archive:focus-visible { border-color: var(--border-soft); background: var(--surface); color: var(--fg) !important; }
 .tauri-session-row .tauri-session-row__delete:disabled, .tauri-session-row .tauri-session-row__archive:disabled { opacity: 0; }
 .tauri-session-row:hover .tauri-session-row__delete:disabled,
 .tauri-session-row:hover .tauri-session-row__archive:disabled,

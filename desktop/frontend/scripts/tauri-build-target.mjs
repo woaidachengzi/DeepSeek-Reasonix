@@ -1,6 +1,24 @@
 // Resolve both the Rust host and Go sidecar from the requested bundle target.
 import { join, resolve } from "node:path";
 
+// Go's automatic selection can keep a newer release from before a security
+// fix. Compare the selected version with the module pin and the fix in Go 1.27.
+export function resolveBridgeGoToolchain(versionOutput, goModule) {
+  const pin = /^toolchain[ \t]+(go\d+\.\d+\.\d+)(?=[ \t\r\n]|$)/m.exec(goModule)?.[1];
+  if (!pin) throw new Error("go.mod must declare the Go patch release used to build the desktop bridge");
+  const selected = /^go version (go\d+\.\d+\.\d+)\s/.exec(versionOutput)?.[1];
+  if (!selected) return pin;
+
+  const [major, minor, patch] = selected.slice(2).split(".").map(Number);
+  const [pinMajor, pinMinor, pinPatch] = pin.slice(2).split(".").map(Number);
+  if (major < pinMajor || (major === pinMajor && minor < pinMinor) ||
+      (major === pinMajor && minor === pinMinor && patch < pinPatch)) {
+    return pin;
+  }
+  if (major === 1 && minor === 27 && patch < 4) return "go1.27.4"; // GO-2026-6859
+  return selected;
+}
+
 // Cargo resolves a relative CARGO_TARGET_DIR from the invocation directory.
 // Bundle relocation and signature checks must address that same candidate.
 export function resolveBundleDirectory(tauriDirectory, args, target, cargoTargetDirectory) {

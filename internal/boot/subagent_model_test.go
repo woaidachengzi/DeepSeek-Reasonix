@@ -132,6 +132,15 @@ func TestSubagentEffectiveIdentityUsesResolvedModelAndEffort(t *testing.T) {
 	if model != "custom/alpha" || effort != "low" {
 		t.Fatalf("override identity = %q/%q, want custom/alpha/low", model, effort)
 	}
+
+	// The parent entry is a copy with its session effort applied. The child
+	// resolves the effort stored in its provider configuration.
+	cfg.Providers[0].Effort = "low"
+	base.Effort = "high"
+	model, effort = subagentEffectiveIdentity(cfg, nil, "custom", base, "alpha", "")
+	if model != "custom/alpha" || effort != "low" {
+		t.Fatalf("configured child identity = %q/%q, want custom/alpha/low", model, effort)
+	}
 }
 
 func TestSubagentEffectiveIdentityUsesAuthoritativeExternalResolver(t *testing.T) {

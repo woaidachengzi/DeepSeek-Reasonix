@@ -10,6 +10,64 @@ import (
 	"time"
 )
 
+func TestSubagentSlotsKeepIdentityFromQueueThroughCompletion(t *testing.T) {
+	scheduler := NewSubagentScheduler(1, 1)
+	agent := &Agent{svc: agentServices{writeScheduler: scheduler}}
+	updates := make(chan []SubagentSlotView, 8)
+	agent.ObserveSubagentSlots(func() { updates <- agent.SubagentSlots("a") })
+	waitForUpdate := func() []SubagentSlotView {
+		t.Helper()
+		select {
+		case views := <-updates:
+			return views
+		case <-time.After(2 * time.Second):
+			t.Fatal("no slot change published")
+			return nil
+		}
+	}
+	ctx := WithParentSession(t.Context(), "a")
+	first, err := scheduler.Acquire(ctx, AcquireRequest{Label: "first"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first()
+	if views := waitForUpdate(); len(views) != 1 || views[0].Status != SubagentSlotRunning {
+		t.Fatalf("first slot change = %+v", views)
+	}
+	acquired := make(chan func(), 1)
+	go func() {
+		release, err := scheduler.Acquire(ctx, AcquireRequest{Label: "second"})
+		if err != nil {
+			t.Error(err)
+		}
+		acquired <- release
+	}()
+	views := waitForUpdate()
+	if len(views) != 2 || views[0].Label != "first" || views[0].Status != SubagentSlotRunning || views[1].Label != "second" || views[1].Status != SubagentSlotQueued {
+		t.Fatalf("active and queued slots = %+v", views)
+	}
+	queued := views[1]
+	if foreign := agent.SubagentSlots("b"); len(foreign) != 0 {
+		t.Fatalf("another session received active or queued slots: %+v", foreign)
+	}
+	first()
+	select {
+	case second := <-acquired:
+		defer second()
+		views = waitForUpdate()
+		queued.Status = SubagentSlotRunning
+		if len(views) != 1 || views[0] != queued {
+			t.Fatalf("activated slot = %+v, want %+v", views, queued)
+		}
+		second()
+	case <-time.After(2 * time.Second):
+		t.Fatal("queued subagent did not acquire its slot")
+	}
+	if views := waitForUpdate(); len(views) != 0 {
+		t.Fatalf("completed slots = %+v, want none", views)
+	}
+}
+
 func TestSchedulerTotalConcurrencyQueues(t *testing.T) {
 	s := NewSubagentScheduler(2, 2)
 	root := t.TempDir()

@@ -2,7 +2,7 @@ import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathS
 import { spawnSync } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolveBuildRunner, resolveBuildTarget, resolveBundleDirectory } from "./tauri-build-target.mjs";
+import { resolveBridgeGoToolchain, resolveBuildRunner, resolveBuildTarget, resolveBundleDirectory } from "./tauri-build-target.mjs";
 import { resolveMacOSProductName, resolveRustPtyBuild, resolveRustPtyCargoCommand } from "./tauri-build-config.mjs";
 import { lockedWorkerDependencies, writeRustPtyNotices } from "./tauri-build-pty-notices.mjs";
 import { randomUUID } from "node:crypto";
@@ -35,6 +35,11 @@ let receiptPlaceholderBytes;
 try {
 receipt.source = await freezeSource(repositoryRoot);
 const buildEnvironment = { ...process.env, ...desktopBuildEnvironment(repositoryRoot) };
+const currentGo = spawnSync("go", ["version"], { cwd: repositoryRoot, encoding: "utf8", env: buildEnvironment });
+if (currentGo.error) throw currentGo.error;
+if (currentGo.status !== 0) throw new Error("could not determine the Go toolchain (go version failed)");
+const goToolchain = resolveBridgeGoToolchain(currentGo.stdout, readFileSync(join(repositoryRoot, "go.mod"), "utf8"));
+receipt.goToolchain = goToolchain;
 
 const hostTriple = spawnSync("rustc", ["--print", "host-tuple"], { encoding: "utf8", env: buildEnvironment });
 if (hostTriple.error) throw hostTriple.error;
@@ -100,7 +105,7 @@ runBuildPhase(receipt, "test-types", () => spawnSync(process.execPath, [join(rep
 runBuildPhase(receipt, "delivery-regression", () => spawnSync(process.execPath, [join(scriptDirectory, "run-delivery-hardening.mjs")], { cwd: repositoryRoot, stdio: "inherit", env: buildEnvironment }));
 const bridgeBuild = runBuildPhase(receipt, "go-bridge", () => spawnSync("go", ["build", "-trimpath", "-o", bridgeBinary, "./cmd/reasonix-desktop-bridge"], {
   cwd: repositoryRoot,
-  env: { ...buildEnvironment, ...goEnv },
+  env: { ...buildEnvironment, ...goEnv, GOTOOLCHAIN: goToolchain },
   stdio: "inherit",
 }));
 if (bridgeBuild.error) throw bridgeBuild.error;

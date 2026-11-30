@@ -632,27 +632,13 @@ func (r *Registry) Names() []string {
 // Schemas exports tool definitions in stable name order for the provider.
 // When a provider-visible allowlist is set, only those tools appear.
 func (r *Registry) Schemas() []provider.ToolSchema {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	names := make([]string, 0, len(r.order))
-	for _, name := range r.order {
-		if r.isProviderVisibleLocked(name) {
-			names = append(names, name)
-		}
-	}
-	sort.Strings(names)
-
-	out := make([]provider.ToolSchema, 0, len(names))
-	for _, name := range names {
-		t := r.tools[name]
-		if t == nil {
-			continue
-		}
+	entries := r.schemaSnapshot(true)
+	out := make([]provider.ToolSchema, 0, len(entries))
+	for _, entry := range entries {
 		out = append(out, provider.ToolSchema{
-			Name:        t.Name(),
-			Description: t.Description(),
-			Parameters:  r.canon[name],
+			Name:        entry.tool.Name(),
+			Description: entry.tool.Description(),
+			Parameters:  entry.parameters,
 		})
 	}
 	return out
@@ -675,32 +661,41 @@ func (r *Registry) SchemasForContext(ctx context.Context) []provider.ToolSchema 
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	entries := r.schemaSnapshot(false)
+	out := make([]provider.ToolSchema, 0, len(entries))
+	for _, entry := range entries {
+		if contextual, ok := entry.tool.(ContextualTool); ok && !contextual.ProviderVisible(ctx) {
+			continue
+		}
+		out = append(out, provider.ToolSchema{Name: entry.tool.Name(), Description: entry.tool.Description(), Parameters: entry.parameters})
+	}
+	return out
+}
+
+type registrySchemaEntry struct {
+	name       string
+	tool       Tool
+	parameters json.RawMessage
+}
+
+// Capture membership and canonical schemas together, then release the lock before
+// tool callbacks. A callback may read the registry while a writer is waiting.
+func (r *Registry) schemaSnapshot(providerVisibleOnly bool) []registrySchemaEntry {
 	r.mu.RLock()
-	names := append([]string(nil), r.order...)
-	entries := make(map[string]struct {
-		t    Tool
-		data json.RawMessage
-	}, len(names))
-	for _, name := range names {
+	capacity := len(r.order)
+	if providerVisibleOnly && r.providerVisible != nil {
+		capacity = min(capacity, len(r.providerVisible))
+	}
+	entries := make([]registrySchemaEntry, 0, capacity)
+	for _, name := range r.order {
+		if providerVisibleOnly && !r.isProviderVisibleLocked(name) {
+			continue
+		}
 		if t := r.tools[name]; t != nil {
-			entries[name] = struct {
-				t    Tool
-				data json.RawMessage
-			}{t: t, data: r.canon[name]}
+			entries = append(entries, registrySchemaEntry{name: name, tool: t, parameters: r.canon[name]})
 		}
 	}
 	r.mu.RUnlock()
-	sort.Strings(names)
-	out := make([]provider.ToolSchema, 0, len(names))
-	for _, name := range names {
-		entry, ok := entries[name]
-		if !ok || entry.t == nil {
-			continue
-		}
-		if contextual, ok := entry.t.(ContextualTool); ok && !contextual.ProviderVisible(ctx) {
-			continue
-		}
-		out = append(out, provider.ToolSchema{Name: entry.t.Name(), Description: entry.t.Description(), Parameters: entry.data})
-	}
-	return out
+	slices.SortFunc(entries, func(a, b registrySchemaEntry) int { return strings.Compare(a.name, b.name) })
+	return entries
 }

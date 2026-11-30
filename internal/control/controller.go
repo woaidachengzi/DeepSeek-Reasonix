@@ -5140,7 +5140,29 @@ func (c *Controller) Jobs() []jobs.View {
 	if c.jobs == nil {
 		return nil
 	}
-	return c.jobs.RunningForSession(c.parentSessionID())
+	return c.RunningJobsForSession(c.parentSessionID())
+}
+
+// RunningJobsForSession reads jobs for a binding already captured by the host.
+func (c *Controller) RunningJobsForSession(sessionID string) []jobs.View {
+	if c.jobs == nil {
+		return nil
+	}
+	return c.jobs.RunningForSession(sessionID)
+}
+
+// ObserveJobs subscribes to committed job changes for the currently bound
+// session and follows changes to the binding. The host must unsubscribe when
+// it releases the controller.
+func (c *Controller) ObserveJobs(onChange func()) func() {
+	if c.jobs == nil {
+		return func() {}
+	}
+	return c.jobs.SubscribeBoundRuntime(c.parentSessionID, func(state jobs.RuntimeState) {
+		if state.SessionID == c.parentSessionID() {
+			onChange()
+		}
+	})
 }
 
 // KillJob cancels a running background job by ID.

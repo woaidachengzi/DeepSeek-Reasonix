@@ -3,11 +3,14 @@ package agent
 // liveClaim is one active writer slot: the declared capability bound plus the
 // paths actually reserved at runtime.
 type liveClaim struct {
-	id       int64
-	writer   bool
-	declared WritePathSet
-	realized []string
-	opaque   bool
+	id        int64
+	writer    bool
+	declared  WritePathSet
+	realized  []string
+	opaque    bool
+	label     string
+	startedAt int64
+	sessionID string
 }
 
 func (c liveClaim) reservation() WritePathSet {

@@ -604,6 +604,7 @@ func (b *bridgeServer) handler() http.Handler {
 	mux.HandleFunc("GET /v1/sessions/deletion-recovery/page", b.authorized(b.pendingSessionDeletesPage))
 	mux.HandleFunc("GET /v1/sessions/title-recovery", b.authorized(b.pendingSessionTitleRecoveries))
 	mux.HandleFunc("GET /v1/sessions/{id}/snapshot", b.authorized(b.sessionSnapshot))
+	mux.HandleFunc("GET /v1/sessions/{id}/running-work", b.authorized(b.sessionRunningWork))
 	mux.HandleFunc("GET /v1/sessions/{id}/workspace-target", b.authorized(b.sessionWorkspaceTarget))
 	mux.HandleFunc("GET /v1/sessions/{id}/pinned-files", b.authorized(b.pinnedFiles))
 	b.terminalRoutes(mux)
@@ -867,6 +868,7 @@ func (b *bridgeServer) health(w http.ResponseWriter, _ *http.Request) {
 	view.Capabilities = append(view.Capabilities, "remote_controller_cancel_v1")
 	view.Capabilities = append(view.Capabilities, "remote_controller_submit_v1")
 	view.Capabilities = append(view.Capabilities, "remote_controller_prompt_v1")
+	view.Capabilities = append(view.Capabilities, "session_running_work")
 	writeJSON(w, http.StatusOK, view)
 }
 

@@ -19,12 +19,13 @@ type runtimeObservers struct {
 }
 
 type runtimeSubscription struct {
-	mu       sync.Mutex
-	session  string
-	callback func(RuntimeState)
-	pending  *RuntimeState
-	draining bool
-	closed   bool
+	mu           sync.Mutex
+	session      string
+	boundSession func() string
+	callback     func(RuntimeState)
+	pending      *RuntimeState
+	draining     bool
+	closed       bool
 }
 
 func (s *runtimeSubscription) enqueue(state RuntimeState) {
@@ -59,6 +60,19 @@ func (s *runtimeSubscription) enqueue(state RuntimeState) {
 // SubscribeRuntime registers before reading, so a completion cannot disappear
 // in the subscribe/read gap. Callbacks run off-lock with one pending snapshot.
 func (m *Manager) SubscribeRuntime(session string, callback func(RuntimeState)) (RuntimeState, func()) {
+	return m.subscribeRuntime(&runtimeSubscription{session: session, callback: callback})
+}
+
+// SubscribeBoundRuntime delivers job changes scoped to the host's current
+// session. Filtering before enqueue prevents old-session changes from replacing
+// pending current-session changes. The binding lookup runs under the observer
+// registry lock and must not call back into the manager.
+func (m *Manager) SubscribeBoundRuntime(boundSession func() string, callback func(RuntimeState)) func() {
+	_, unsubscribe := m.subscribeRuntime(&runtimeSubscription{boundSession: boundSession, callback: callback})
+	return unsubscribe
+}
+
+func (m *Manager) subscribeRuntime(sub *runtimeSubscription) (RuntimeState, func()) {
 	m.runtimeObservers.mu.Lock()
 	defer m.runtimeObservers.mu.Unlock()
 	m.runtimeObservers.next++
@@ -66,9 +80,11 @@ func (m *Manager) SubscribeRuntime(session string, callback func(RuntimeState)) 
 	if m.runtimeObservers.listeners == nil {
 		m.runtimeObservers.listeners = map[uint64]*runtimeSubscription{}
 	}
-	sub := &runtimeSubscription{session: session, callback: callback}
 	m.runtimeObservers.listeners[id] = sub
-	initial := RuntimeState{SessionID: session, Revision: m.runtimeObservers.revision, Running: len(m.RunningForSession(session))}
+	initial := RuntimeState{SessionID: sub.session, Revision: m.runtimeObservers.revision}
+	if sub.boundSession == nil {
+		initial.Running = len(m.RunningForSession(sub.session))
+	}
 	return initial, func() {
 		m.runtimeObservers.mu.Lock()
 		delete(m.runtimeObservers.listeners, id)
@@ -87,9 +103,19 @@ func (m *Manager) notifyRuntime(session, jobID string) {
 	defer m.runtimeObservers.mu.Unlock()
 	m.runtimeObservers.revision++
 	for _, sub := range m.runtimeObservers.listeners {
-		if sub.session != "" && session != "" && sub.session != session {
+		scope := sub.session
+		switch {
+		case sub.boundSession != nil:
+			scope = sub.boundSession()
+			// A binding notification has no job or originating session. Deliver
+			// it with the new scope so the host can clear its previous view.
+			bindingChanged := session == "" && jobID == ""
+			if scope == "" || (scope != session && !bindingChanged) {
+				continue
+			}
+		case scope != "" && session != "" && scope != session:
 			continue
 		}
-		sub.enqueue(RuntimeState{SessionID: sub.session, JobID: jobID, Revision: m.runtimeObservers.revision, Running: len(m.RunningForSession(sub.session))})
+		sub.enqueue(RuntimeState{SessionID: scope, JobID: jobID, Revision: m.runtimeObservers.revision, Running: len(m.RunningForSession(scope))})
 	}
 }

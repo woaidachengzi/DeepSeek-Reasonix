@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
+
+	"reasonix/internal/provider"
 )
 
 // stubTool is a minimal Tool for registry tests.
@@ -30,6 +33,13 @@ func (s stubTool) MCPServerName() string                                    { re
 func (s stubTool) MCPRawToolName() string                                   { return s.raw }
 func (s stubTool) MCPVisibleToolName() string                               { return s.visible }
 func (s stubTool) MCPPackageName() string                                   { return s.pkg }
+
+type describedTool struct {
+	stubTool
+	describe func() string
+}
+
+func (t describedTool) Description() string { return t.describe() }
 
 func TestRegistryResolvesPortableMCPReferencesOnlyWhenUnique(t *testing.T) {
 	r := NewRegistry()
@@ -238,6 +248,51 @@ func TestRegistrySchemasStableAndCanonical(t *testing.T) {
 	}
 	if got, want := string(schemas[1].Parameters), `{"properties":{"a":{"type":"string"},"b":{"type":"string"}},"required":["a","b"],"type":"object"}`; got != want {
 		t.Fatalf("zeta schema = %s, want %s", got, want)
+	}
+}
+
+func TestRegistrySchemasAllowsReentryDuringToolReplacement(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	r := NewRegistry()
+	descriptionStarted, writerDone := make(chan struct{}), make(chan struct{})
+	r.Add(describedTool{
+		stubTool: stubTool{name: "probe"},
+		describe: func() string {
+			close(descriptionStarted)
+			// Pause the callback while another goroutine replaces this tool.
+			select {
+			case <-writerDone:
+				if _, ok := r.Get("probe"); ok {
+					return "description from captured tool"
+				}
+			case <-ctx.Done():
+			}
+			return "description did not complete registry lookup"
+		},
+	})
+	result := make(chan []provider.ToolSchema, 1)
+	go func() { result <- r.Schemas() }()
+	select {
+	case <-descriptionStarted:
+	case <-ctx.Done():
+		t.Fatal("Schemas did not reach the description callback")
+	}
+	go func() {
+		r.Add(stubTool{name: "probe", schema: json.RawMessage(`{"type":"string"}`)})
+		close(writerDone)
+	}()
+	select {
+	case got := <-result:
+		if len(got) != 1 || got[0].Name != "probe" || got[0].Description != "description from captured tool" || string(got[0].Parameters) != `{"properties":{},"type":"object"}` {
+			t.Fatalf("in-flight schema did not complete with the captured tool and parameters: %+v", got)
+		}
+	case <-ctx.Done():
+		t.Fatal("Schemas blocked the registry writer while the description callback was running")
+	}
+	if got := r.Schemas(); len(got) != 1 || got[0].Description != "probe desc" || string(got[0].Parameters) != `{"type":"string"}` {
+		t.Fatalf("next schema did not use the replacement tool and parameters: %+v", got)
 	}
 }
 

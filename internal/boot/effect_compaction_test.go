@@ -3,14 +3,114 @@ package boot
 import (
 	"context"
 	"fmt"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"reasonix/internal/agent"
+	"reasonix/internal/agent/testutil"
 	"reasonix/internal/event"
 	"reasonix/internal/provider"
 )
+
+func TestResumedCompactedSessionKeepsWorkspaceForPromptAndTools(t *testing.T) {
+	isolateConfigHome(t)
+	project, other := robustTempDir(t), robustTempDir(t)
+	t.Chdir(other)
+	writeFile(t, project, "marker.txt", "project-a-marker")
+	writeFile(t, other, "marker.txt", "wrong-working-directory")
+	writeFile(t, project, "reasonix.toml", `
+default_model = "test-model"
+
+[agent]
+system_prompt = "BASE"
+recent_keep = 1
+
+[environment]
+enabled = false
+
+[[providers]]
+name = "test-model"
+kind = "boot-token-profile-test"
+model = "x"
+context_window = 32000
+`)
+	registerBootTokenProfileTestProvider()
+	mock := testutil.NewMock("workspace-context",
+		testutil.Turn{Text: "first answer"},
+		testutil.Turn{Text: "second answer"},
+		testutil.Turn{Text: "third answer"},
+		testutil.Turn{Text: "compacted summary"},
+		testutil.Turn{ToolCalls: []provider.ToolCall{{ID: "read-marker", Name: "read_file", Arguments: `{"path":"marker.txt"}`}}},
+		testutil.Turn{Text: "verified"},
+	)
+	setBootTokenProfileTestProvider(t, mock)
+	ctx := t.Context()
+	opts := Options{WorkspaceRoot: project, SessionDir: filepath.Join(t.TempDir(), "sessions"), Sink: event.Discard}
+	first, err := Build(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(first.Close)
+	first.EnsureSessionPath()
+	path := first.SessionPath()
+	lease, err := agent.TryAcquireSessionLease(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+	for _, prompt := range []string{"inspect the first detail", "inspect the second detail", "inspect the third detail"} {
+		if err := first.Run(ctx, prompt+"\n"+strings.Repeat("historical evidence for the workspace fixture. ", 80)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := first.Compact(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Snapshot(); err != nil {
+		t.Fatal(err)
+	}
+	first.Close()
+	state, ok, err := agent.LoadCompactionState(path)
+	if err != nil || !ok || len(state.Projection.Messages) == 0 {
+		t.Fatalf("no saved compaction projection: exists=%t err=%v", ok, err)
+	}
+	loaded, err := agent.LoadSession(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := Build(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resumed.Close()
+	resumed.Resume(loaded, path)
+	if err := resumed.Run(ctx, "read the relative marker file"); err != nil {
+		t.Fatal(err)
+	}
+	req := mock.LastRequest()
+	if req == nil {
+		t.Fatal("no request after resume")
+	}
+	workspace := sessionContextMessage(req.Messages)
+	if !strings.Contains(workspace, "Current workspace: "+strconv.Quote(project)) || strings.Contains(workspace, other) {
+		t.Fatalf("resumed workspace context = %q", workspace)
+	}
+	sawSummary, sawMarker := false, false
+	for _, message := range req.Messages {
+		sawSummary = sawSummary || strings.Contains(message.Content, "compacted summary")
+		if message.Role == provider.RoleTool && strings.Contains(message.Content, "project-a-marker") &&
+			!strings.Contains(message.Content, "wrong-working-directory") {
+			sawMarker = true
+		}
+	}
+	if !sawSummary || !sawMarker {
+		t.Fatalf("resumed request summary=%t, workspace marker=%t", sawSummary, sawMarker)
+	}
+}
 
 const deepSeekOverflowBody = `{"error":{"message":"This model's maximum context length is %d tokens. However, you requested %d tokens (%d in the messages, %d in the completion). Please reduce the length of the messages or completion.","type":"invalid_request_error","param":null,"code":"invalid_request_error"}}`
 

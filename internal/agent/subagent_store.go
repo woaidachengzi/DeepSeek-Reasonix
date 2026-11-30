@@ -399,6 +399,24 @@ func (s *SubagentStore) PrepareFresh(spec SubagentSpec) (*SubagentRun, error) {
 	return &SubagentRun{Ref: ref, Session: NewSession(spec.SystemPrompt), Meta: meta, store: s, release: release}, nil
 }
 
+// ContinuationEffort preserves the saved effort when a child model is selected
+// without an explicit effort. PrepareContinue still verifies the full identity
+// under the transcript lock before the child can run.
+func (s *SubagentStore) ContinuationEffort(ref, model, effort string) (string, error) {
+	ref = strings.TrimSpace(ref)
+	if s == nil || ref == "" || strings.TrimSpace(model) == "" || strings.TrimSpace(effort) != "" {
+		return effort, nil
+	}
+	meta, err := s.LoadMeta(ref)
+	if err != nil {
+		return "", err
+	}
+	if meta.Effort == "" {
+		return "auto", nil
+	}
+	return meta.Effort, nil
+}
+
 func (s *SubagentStore) PrepareContinue(ref string, spec SubagentSpec) (*SubagentRun, error) {
 	if s == nil {
 		return nil, fmt.Errorf("subagent continuation is not available in this session")

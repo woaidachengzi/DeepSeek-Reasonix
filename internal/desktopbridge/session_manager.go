@@ -34,6 +34,7 @@ type SessionManager interface {
 	BoundShell(sessionID string) (string, bool)
 	SessionMetrics(sessionID string) (SessionMetrics, bool)
 	SessionBalance(ctx context.Context, sessionID string) (*SessionBalance, bool, error)
+	RunningWork(sessionID string) ([]RunningWorkItem, error)
 	MemoryRecall(sessionID, workspaceRoot string) (MemoryRecallView, bool)
 	SetReasoningLanguage(sessionID, language string) bool
 	SetCompactRatio(sessionID string, ratio float64) bool

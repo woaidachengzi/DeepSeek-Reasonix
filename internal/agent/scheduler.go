@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 )
 
 // SubagentSlotStatus is the queue lifecycle shown for background task/fleet
@@ -51,14 +52,68 @@ type SubagentScheduler struct {
 	parentClaims []WritePathSet
 
 	// waiters are FIFO waiters for non-nested acquires.
-	waiters []*schedulerWaiter
+	waiters        []*schedulerWaiter
+	onSlotsChanged func()
 }
 
 type schedulerWaiter struct {
-	req    AcquireRequest
-	ready  chan struct{}
-	failed error
-	id     int64
+	req       AcquireRequest
+	ready     chan struct{}
+	failed    error
+	id        int64
+	startedAt int64
+	sessionID string
+}
+
+// SubagentSlotView is the display metadata of one active or queued subagent.
+type SubagentSlotView struct {
+	ID        int64
+	Label     string
+	Status    SubagentSlotStatus
+	StartedAt int64 // Unix milliseconds since the subagent requested its slot.
+}
+
+// SubagentSlots returns the activity owned by one session binding. The
+// scheduler can outlive a binding when a controller rotates its transcript.
+func (a *Agent) SubagentSlots(sessionID string) []SubagentSlotView {
+	if a == nil || a.svc.writeScheduler == nil {
+		return nil
+	}
+	s := a.svc.writeScheduler
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	views := make([]SubagentSlotView, 0, len(s.activeLive)+len(s.waiters))
+	for _, live := range s.activeLive {
+		if live.sessionID == sessionID {
+			views = append(views, SubagentSlotView{ID: live.id, Label: live.label, Status: SubagentSlotRunning, StartedAt: live.startedAt})
+		}
+	}
+	for _, waiter := range s.waiters {
+		if waiter.sessionID == sessionID {
+			views = append(views, SubagentSlotView{ID: waiter.id, Label: waiter.req.Label, Status: SubagentSlotQueued, StartedAt: waiter.startedAt})
+		}
+	}
+	return views
+}
+
+// ObserveSubagentSlots registers the owning host's activity invalidation.
+// The callback runs after the scheduler commits a slot change and unlocks.
+func (a *Agent) ObserveSubagentSlots(onChange func()) {
+	if a == nil || a.svc.writeScheduler == nil {
+		return
+	}
+	s := a.svc.writeScheduler
+	s.mu.Lock()
+	s.onSlotsChanged = onChange
+	s.mu.Unlock()
+}
+
+func (s *SubagentScheduler) unlockAfterSlotsChanged(changed bool) {
+	observe := s.onSlotsChanged
+	s.mu.Unlock()
+	if changed && observe != nil {
+		observe()
+	}
 }
 
 // NewSubagentScheduler builds a scheduler with the given limits (normalized).
@@ -97,18 +152,22 @@ func (s *SubagentScheduler) AcquireWithID(ctx context.Context, req AcquireReques
 	}
 
 	s.mu.Lock()
-	if ok, reason := s.canStartIncomingLocked(req); ok {
-		id := s.activateLocked(req)
-		s.mu.Unlock()
-		return s.makeReleaseID(id), id, nil
-	} else if req.Nested {
+	canStart, reason := s.canStartIncomingLocked(req)
+	if !canStart && req.Nested {
 		s.mu.Unlock()
 		return noop, 0, fmt.Errorf("subagent concurrency limit reached (%s); nested subagents fail fast to avoid parent/child slot deadlock", reason)
 	}
-
-	w := &schedulerWaiter{req: req, ready: make(chan struct{})}
+	s.nextClaimID++
+	id, startedAt := s.nextClaimID, time.Now().UnixMilli()
+	sessionID := ParentSession(ctx)
+	if canStart {
+		s.activateLocked(req, id, startedAt, sessionID)
+		s.unlockAfterSlotsChanged(true)
+		return s.makeReleaseID(id), id, nil
+	}
+	w := &schedulerWaiter{req: req, ready: make(chan struct{}), id: id, startedAt: startedAt, sessionID: sessionID}
 	s.waiters = append(s.waiters, w)
-	s.mu.Unlock()
+	s.unlockAfterSlotsChanged(true)
 
 	select {
 	case <-w.ready:
@@ -118,9 +177,9 @@ func (s *SubagentScheduler) AcquireWithID(ctx context.Context, req AcquireReques
 		return s.makeReleaseID(w.id), w.id, nil
 	case <-ctx.Done():
 		s.mu.Lock()
-		s.removeWaiterLocked(w)
-		s.pumpWaitersLocked()
-		s.mu.Unlock()
+		removed := s.removeWaiterLocked(w)
+		promoted := s.pumpWaitersLocked()
+		s.unlockAfterSlotsChanged(removed || promoted)
 		select {
 		case <-w.ready:
 			if w.failed == nil {
@@ -152,7 +211,8 @@ func (s *SubagentScheduler) Realize(id int64, paths WritePathSet) error {
 		return nil
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	var promoted bool
+	defer func() { s.unlockAfterSlotsChanged(promoted) }()
 	idx := s.liveIndexLocked(id)
 	if idx < 0 {
 		return fmt.Errorf("write path is claimed by a running background subagent; wait for it to finish before writing the same path")
@@ -168,7 +228,7 @@ func (s *SubagentScheduler) Realize(id int64, paths WritePathSet) error {
 	}
 	claim.realized = nextPaths
 	s.activeLive[idx] = claim
-	s.pumpWaitersLocked()
+	promoted = s.pumpWaitersLocked()
 	return nil
 }
 
@@ -219,8 +279,7 @@ func (s *SubagentScheduler) ReserveParentWrite(paths WritePathSet) (release func
 		once.Do(func() {
 			s.mu.Lock()
 			s.parentClaims = removeClaim(s.parentClaims, paths)
-			s.pumpWaitersLocked()
-			s.mu.Unlock()
+			s.unlockAfterSlotsChanged(s.pumpWaitersLocked())
 		})
 	}, nil
 }
@@ -288,7 +347,7 @@ func (s *SubagentScheduler) makeReleaseID(id int64) func() {
 			s.mu.Lock()
 			s.deactivateIDLocked(id)
 			s.pumpWaitersLocked()
-			s.mu.Unlock()
+			s.unlockAfterSlotsChanged(true)
 		})
 	}
 }
@@ -332,15 +391,12 @@ func (s *SubagentScheduler) canStartLocked(req AcquireRequest) (bool, string) {
 	return true, ""
 }
 
-func (s *SubagentScheduler) activateLocked(req AcquireRequest) int64 {
+func (s *SubagentScheduler) activateLocked(req AcquireRequest, id, startedAt int64, sessionID string) {
 	s.activeTotal++
-	s.nextClaimID++
-	id := s.nextClaimID
 	if req.Writer {
 		s.activeWriters++
 	}
-	s.activeLive = append(s.activeLive, liveClaim{id: id, writer: req.Writer, declared: req.WritePaths})
-	return id
+	s.activeLive = append(s.activeLive, liveClaim{id: id, writer: req.Writer, declared: req.WritePaths, label: req.Label, startedAt: startedAt, sessionID: sessionID})
 }
 
 func (s *SubagentScheduler) deactivateIDLocked(id int64) {
@@ -357,9 +413,9 @@ func (s *SubagentScheduler) deactivateIDLocked(id int64) {
 	s.activeLive = append(s.activeLive[:idx], s.activeLive[idx+1:]...)
 }
 
-func (s *SubagentScheduler) pumpWaitersLocked() {
+func (s *SubagentScheduler) pumpWaitersLocked() bool {
 	if len(s.waiters) == 0 {
-		return
+		return false
 	}
 	remaining := s.waiters[:0]
 	// A blocked whole-workspace writer is a FIFO barrier for later writers,
@@ -371,7 +427,7 @@ func (s *SubagentScheduler) pumpWaitersLocked() {
 			continue
 		}
 		if ok, _ := s.canStartLocked(w.req); ok {
-			w.id = s.activateLocked(w.req)
+			s.activateLocked(w.req, w.id, w.startedAt, w.sessionID)
 			close(w.ready)
 			continue
 		}
@@ -380,12 +436,14 @@ func (s *SubagentScheduler) pumpWaitersLocked() {
 			wholeWriterPending = true
 		}
 	}
+	promoted := len(remaining) < len(s.waiters)
 	s.waiters = remaining
+	return promoted
 }
 
-func (s *SubagentScheduler) removeWaiterLocked(target *schedulerWaiter) {
+func (s *SubagentScheduler) removeWaiterLocked(target *schedulerWaiter) bool {
 	if len(s.waiters) == 0 {
-		return
+		return false
 	}
 	out := s.waiters[:0]
 	for _, w := range s.waiters {
@@ -394,7 +452,9 @@ func (s *SubagentScheduler) removeWaiterLocked(target *schedulerWaiter) {
 		}
 		out = append(out, w)
 	}
+	removed := len(out) < len(s.waiters)
 	s.waiters = out
+	return removed
 }
 
 func removeClaim(claims []WritePathSet, target WritePathSet) []WritePathSet {

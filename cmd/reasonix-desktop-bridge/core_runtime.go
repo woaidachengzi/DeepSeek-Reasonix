@@ -162,6 +162,9 @@ func (f *controllerFactory) options(request desktopbridge.OpenRequest) (boot.Opt
 		opts.Sink = event.Discard
 	}
 	lifecycleSink := newBridgeLifecycleSink(opts.Sink, request.SessionID)
+	if f.events != nil {
+		lifecycleSink.runningWorkChanged = func() { f.events.RunningWorkChanged(request.SessionID) }
+	}
 	if f.ownedEvents != nil {
 		lifecycleSink.ownedSource = f.ownedEvents.NewSource()
 	}
@@ -219,15 +222,16 @@ func (f *controllerFactory) Open(ctx context.Context, request desktopbridge.Open
 }
 
 type bridgeLifecycleSink struct {
-	modelTimings *modelTimingBuffer
-	inner        event.Sink
-	sessionID    string
-	sessionPath  string
-	identityPath string
-	mu           sync.Mutex
-	identities   *sessionidentity.Store
-	markedReady  bool
-	ownedSource  *desktopbridge.OwnedEventSource
+	modelTimings       *modelTimingBuffer
+	inner              event.Sink
+	sessionID          string
+	sessionPath        string
+	identityPath       string
+	mu                 sync.Mutex
+	identities         *sessionidentity.Store
+	markedReady        bool
+	ownedSource        *desktopbridge.OwnedEventSource
+	runningWorkChanged func()
 }
 
 func newBridgeLifecycleSink(inner event.Sink, sessionID string) *bridgeLifecycleSink {
@@ -239,6 +243,10 @@ func newBridgeLifecycleSink(inner event.Sink, sessionID string) *bridgeLifecycle
 		inner: inner, sessionID: sessionID, sessionPath: sessionPath,
 		identityPath: appconfig.DesktopSessionIdentityPath(),
 	}
+}
+
+func (s *bridgeLifecycleSink) RuntimeStateChanged(snapshot event.RuntimeStateSnapshot) {
+	event.PublishRuntimeState(s.inner, snapshot)
 }
 
 func (s *bridgeLifecycleSink) Emit(input event.Event) {
@@ -518,6 +526,7 @@ type controllerRuntime struct {
 	controller          *control.Controller
 	sessionID           string
 	lifecycleSink       *bridgeLifecycleSink
+	runningWorkStop     func()
 	snapshotStop        chan struct{}
 	snapshotStopped     chan struct{}
 	snapshotStopOne     sync.Once
@@ -1042,7 +1051,7 @@ func (r *controllerRuntime) Delete() error {
 			return err
 		}
 		terminalErr := r.closeTerminals()
-		r.controller.Close()
+		r.closeController()
 		r.deleted.Store(true)
 		return terminalErr
 	}
@@ -1064,7 +1073,7 @@ func (r *controllerRuntime) Delete() error {
 	if err := identities.FinishDelete(context.Background(), r.sessionID, path); err != nil {
 		return fmt.Errorf("finalize desktop bridge session deletion: %w", bridgeIdentityConflict(err))
 	}
-	r.controller.Close()
+	r.closeController()
 	r.deleted.Store(true)
 	return nil
 }
@@ -1540,11 +1549,11 @@ func (r *controllerRuntime) Shutdown() error {
 	if r.deleting.Load() {
 		// A failed or interrupted sweep has already fenced this identity.
 		// Snapshotting here would recreate a transcript during deletion.
-		r.controller.Close()
+		r.closeController()
 		return errors.Join(terminalErr, r.lifecycleSink.Close())
 	}
 	err := r.controller.SnapshotForShutdown()
-	r.controller.Close()
+	r.closeController()
 	return errors.Join(terminalErr, err, r.lifecycleSink.Close())
 }
 

@@ -141,7 +141,7 @@ Linux deb 应先核对随包清单，再使用 `sudo apt install ./<package>.deb
 
 ## 构建
 
-普通构建需要 **Node 24+**、**pnpm 10.34.5**、与 `go.mod` 匹配的 Go（固定工具链 **1.26.6**）、Rust 和目标平台的原生构建／WebView 依赖。普通宿主声明 Rust 1.89+；Cua 额外系统／SDK 要求见[独立指南](./desktop/cua-runtime/README.md)。
+普通构建需要 **Node 24+**、**pnpm 10.34.5**、Go（`go.mod` 推荐工具链 **1.26.11**）、Rust 和目标平台的原生构建／WebView 依赖。普通宿主声明 Rust 1.89+；Cua 额外系统／SDK 要求见[独立指南](./desktop/cua-runtime/README.md)。
 
 ```bash
 git clone --branch experiment/tauri https://github.com/woaidachengzi/DeepSeek-Reasonix.git

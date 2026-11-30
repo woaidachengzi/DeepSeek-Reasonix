@@ -46,6 +46,7 @@ func (r *controllerRuntime) ReleaseForReplacement() error {
 	terminalErr := r.closeTerminals()
 	r.cancelMCPOAuthFlows()
 	r.stopTurnSnapshotMonitor()
+	r.stopObservingRunningWork()
 	r.controller.ReleaseResources()
 	r.replacementMu.Lock()
 	undo := r.replacementRollback

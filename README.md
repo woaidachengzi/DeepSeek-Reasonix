@@ -22,7 +22,7 @@ Updated **2026-11-07**. Versions belong to separate build configurations, not on
 | --- | --- | --- |
 | Isolated Tauri Preview | `0.1.0` | Separate managed profile for development and migration evaluation |
 | macOS original-profile edition | `0.1.58` | Prepared original `~/.reasonix` profile; native macOS computer-control engine |
-| macOS Cua edition | `0.1.83` | Same takeover application identity and prepared profile; bundles the Cua Rust runtime, faster long-session saves, and missing project folder recovery; macOS 14+ |
+| macOS Cua edition | `0.1.84` | Same takeover application identity and prepared profile; bundles the Cua Rust runtime and improved keyboard and pointer behavior for sidebar actions; macOS 14+ |
 | GNU/Linux Cua Preview | `0.1.80` | Preview identity; ARM64 Ubuntu package and scoped acceptance recorded below |
 
 Sources: [Preview](./desktop/tauri/tauri.conf.json), [takeover](./desktop/tauri/tauri.takeover.conf.json), [macOS Cua](./desktop/tauri/tauri.cua.conf.json), [Linux Cua](./desktop/tauri/tauri.cua.linux.conf.json). Check **Runtime status → Build and version details** for the app actually running. Source support alone does not switch an ordinary installation to Cua.
@@ -141,7 +141,7 @@ Packages contain no maintainer API keys, personal configuration or cloned-voice 
 
 ## Build
 
-Ordinary builds need **Node 24+**, **pnpm 10.34.5**, Go matching `go.mod` (toolchain **1.26.6**), Rust and native build/WebView dependencies. The ordinary host declares Rust 1.89+; Cua has additional system/SDK prerequisites in its [build guide](./desktop/cua-runtime/README.md).
+Ordinary builds need **Node 24+**, **pnpm 10.34.5**, Go (preferred toolchain **1.26.11** in `go.mod`), Rust and native build/WebView dependencies. The ordinary host declares Rust 1.89+; Cua has additional system/SDK prerequisites in its [build guide](./desktop/cua-runtime/README.md).
 
 ```bash
 git clone --branch experiment/tauri https://github.com/woaidachengzi/DeepSeek-Reasonix.git

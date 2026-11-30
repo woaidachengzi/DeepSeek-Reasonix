@@ -117,6 +117,6 @@ func (r *controllerRuntime) PrepareArchive() error {
 func (r *controllerRuntime) ReleaseArchived() {
 	r.cancelMCPOAuthFlows()
 	r.stopTurnSnapshotMonitor()
-	r.controller.Close()
+	r.closeController()
 	_ = r.lifecycleSink.Close()
 }

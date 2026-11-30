@@ -1798,6 +1798,19 @@ export async function tauriBridgeSnapshot(sessionId: string): Promise<TauriBridg
   return invoke<TauriBridgeSnapshot>("bridge_session_snapshot", { request: { sessionId } });
 }
 
+export interface TauriRunningWorkItem {
+  id: string;
+  kind: "job" | "subagent";
+  label: string;
+  status: "queued" | "running";
+  startedAt: number;
+}
+
+export async function tauriRunningWork(sessionId: string): Promise<TauriRunningWorkItem[]> {
+  requireTauri();
+  return invoke<TauriRunningWorkItem[]>("bridge_running_work", { request: { sessionId } });
+}
+
 export async function tauriBridgeHistory(sessionId: string, beforeIndex?: number): Promise<TauriBridgeHistory> {
   requireTauri();
   const request = beforeIndex === undefined ? { sessionId } : { sessionId, beforeIndex };

@@ -18,8 +18,16 @@ func (r *controllerRuntime) ReadOwnedPrompt(ctx context.Context, scope desktopbr
 }
 
 func (r *controllerRuntime) ActivateOwnedEvents(scope desktopbridge.OwnedCommandScope) {
-	if r.lifecycleSink != nil && r.lifecycleSink.ownedSource != nil {
+	if r.lifecycleSink == nil {
+		return
+	}
+	if r.lifecycleSink.ownedSource != nil {
 		r.lifecycleSink.ownedSource.Activate(scope)
+	}
+	r.observeRunningWork(scope.SessionPath)
+	if changed := r.lifecycleSink.runningWorkChanged; changed != nil {
+		// Replacing the runtime can remove work without a new job or slot event.
+		changed()
 	}
 }
 

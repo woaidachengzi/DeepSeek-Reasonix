@@ -19,6 +19,7 @@ import (
 func TestSubagentStoreContinueLoadsSavedTranscript(t *testing.T) {
 	store := NewSubagentStore(t.TempDir())
 	spec := testSubagentSpec(t, "review")
+	spec.Effort = "low"
 	run, err := store.PrepareFresh(spec)
 	if err != nil {
 		t.Fatalf("PrepareFresh: %v", err)
@@ -30,6 +31,14 @@ func TestSubagentStoreContinueLoadsSavedTranscript(t *testing.T) {
 	}
 	run.Release()
 
+	effort, err := store.ContinuationEffort(run.Ref, spec.Model, "")
+	if err != nil || effort != spec.Effort {
+		t.Fatalf("implicit continuation effort = %q, %v; want %q", effort, err, spec.Effort)
+	}
+	effort, err = store.ContinuationEffort(run.Ref, spec.Model, "high")
+	if err != nil || effort != "high" {
+		t.Fatalf("explicit continuation effort = %q, %v; want high", effort, err)
+	}
 	continued, err := store.PrepareContinue(run.Ref, spec)
 	if err != nil {
 		t.Fatalf("PrepareContinue: %v", err)

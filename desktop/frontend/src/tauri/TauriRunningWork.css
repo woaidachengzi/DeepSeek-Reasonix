@@ -1,0 +1,10 @@
+.tauri-archives-panel.tauri-running-work {
+  margin: auto;
+  width: min(440px, calc(100vw - 32px));
+  box-sizing: border-box;
+  color: var(--fg);
+}
+
+.tauri-running-work::backdrop { background: rgb(0 0 0 / 35%); }
+.tauri-running-work__actions { display: flex; gap: 6px; }
+.tauri-running-work article > span { flex: 0 0 auto; color: var(--fg-dim); font-size: 12px; }
