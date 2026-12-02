@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"slices"
 	"sync"
 	"testing"
 
@@ -183,10 +184,11 @@ func TestUnnumberedContextLimitSkipsIdenticalRetry(t *testing.T) {
 	}
 }
 
-func TestPromptOnlyOverflowCompactsOnceAndPreservesCurrentAttachment(t *testing.T) {
+func TestPromptOnlyOverflowPreservesCurrentTurnAndAttachment(t *testing.T) {
 	const (
 		latest = "Analyze the attached screenshot"
 		image  = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg=="
+		callID = "completed-current-tool"
 	)
 	apiErr := &provider.APIError{
 		Provider: "compatible", Status: 400,
@@ -196,12 +198,15 @@ func TestPromptOnlyOverflowCompactsOnceAndPreservesCurrentAttachment(t *testing.
 	if limit == nil {
 		t.Fatal("provider did not recognize the prompt overflow")
 	}
+	summaryLimit := &provider.ContextLimitError{APIError: &provider.APIError{Provider: "compatible", Status: 400, Body: "summary input exceeds the context window"}}
 	for _, tc := range []struct {
-		name  string
-		retry error
+		name        string
+		summaryErrs []error
+		retry       error
 	}{
-		{name: "recovers"},
-		{name: "stops when the rebuilt prompt also exceeds the window", retry: limit},
+		{name: "recovers", summaryErrs: []error{nil}},
+		{name: "falls back when the summary input also exceeds the window", summaryErrs: []error{summaryLimit, nil}},
+		{name: "stops when the rebuilt prompt also exceeds the window", summaryErrs: []error{nil}, retry: limit},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			prov := &scriptedBudgetProvider{
@@ -209,12 +214,16 @@ func TestPromptOnlyOverflowCompactsOnceAndPreservesCurrentAttachment(t *testing.
 					WindowMode: provider.ContextWindowShared, AutoOutputTokens: 384_000,
 					MaxOutputTokens: 384_000, LimitMode: provider.OutputLimitOmitWhenSafe,
 				},
-				errs: []error{limit, nil, tc.retry},
+				errs: append(append([]error{limit}, tc.summaryErrs...), tc.retry),
 			}
 			a := newBudgetAgent(t, prov)
 			history := foldableSessionOverForce(6).Messages
 			history[len(history)-1].Content = latest
 			history[len(history)-1].Images = []string{image}
+			history = append(history,
+				provider.Message{Role: provider.RoleAssistant, ToolCalls: []provider.ToolCall{{ID: callID, Name: "budget_fixture", Arguments: `{"q":"image format"}`}}},
+				provider.Message{Role: provider.RoleTool, Name: "budget_fixture", ToolCallID: callID, Content: "format is PNG"},
+			)
 			a.sess.conversation.Replace(history)
 			before := a.sess.conversation.Snapshot()
 
@@ -222,17 +231,40 @@ func TestPromptOnlyOverflowCompactsOnceAndPreservesCurrentAttachment(t *testing.
 			if !errors.Is(got.err, tc.retry) {
 				t.Fatalf("sampling error = %v, want %v", got.err, tc.retry)
 			}
-			if len(prov.reqs) != 3 || !requestContains(prov.reqs[1], "Compact the preceding conversation prefix") {
-				t.Fatalf("got %d requests; want one sampling request, one summary, then one retry", len(prov.reqs))
+			retryIndex := 1 + len(tc.summaryErrs)
+			if len(prov.reqs) != retryIndex+1 || !isSummaryRequest(prov.reqs[1]) {
+				t.Fatalf("got %d requests; want one sampling request, %d summary requests, and one retry", len(prov.reqs), len(tc.summaryErrs))
 			}
-			if sameProviderRequestExceptMaxTokens(prov.reqs[0], prov.reqs[2]) {
+			if len(tc.summaryErrs) == 2 {
+				slim := prov.reqs[2]
+				if len(slim.Tools) != 0 || len(slim.Messages) != 2 || !isSummaryRequest(slim) || slim.Messages[0].Content != slimSummarySystemPrompt {
+					t.Fatal("unnumbered summary overflow did not go directly to the bounded transcript")
+				}
+			}
+			if sameProviderRequestExceptMaxTokens(prov.reqs[0], prov.reqs[retryIndex]) {
 				t.Fatal("recovery retried the same prompt")
 			}
-			for _, idx := range []int{0, 2} {
+			for _, idx := range []int{0, retryIndex} {
 				messages := prov.reqs[idx].Messages
-				last := messages[len(messages)-1]
-				if last.Role != provider.RoleUser || last.Content != latest || !reflect.DeepEqual(last.Images, []string{image}) {
-					t.Errorf("request %d lost the active user message or its attachment", idx)
+				users, calls, results := 0, 0, 0
+				for _, msg := range messages {
+					if msg.Role == provider.RoleUser && msg.Content == latest {
+						users++
+						if !slices.Equal(msg.Images, []string{image}) {
+							t.Errorf("request %d lost the active attachment", idx)
+						}
+					}
+					for _, call := range msg.ToolCalls {
+						if call.ID == callID {
+							calls++
+						}
+					}
+					if msg.Role == provider.RoleTool && msg.ToolCallID == callID {
+						results++
+					}
+				}
+				if users != 1 || calls != 1 || results != 1 {
+					t.Errorf("request %d has %d active messages, %d completed calls, %d results", idx, users, calls, results)
 				}
 			}
 			if !reflect.DeepEqual(a.sess.conversation.Snapshot(), before) {

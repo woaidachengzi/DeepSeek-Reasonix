@@ -485,13 +485,14 @@ func (c *client) readStream(ctx context.Context, resp *http.Response, out chan<-
 		return call
 	}
 	textDeltas := make(map[string]bool)
-	reasoningDeltas := make(map[string]bool)
+	reasoningParts := make(map[reasoningPartKey]bool)
 	seenSearchItems := make(map[string]struct{})
 	var responsesItems []json.RawMessage
 	var text, reasoning strings.Builder
 	reasoningID := ""
 	reasoningStatus := ""
 	terminal := false
+	completed := false
 	failed := false
 	completedResponseID := ""
 
@@ -510,6 +511,7 @@ func (c *client) readStream(ctx context.Context, resp *http.Response, out chan<-
 				return
 			}
 			terminal = true
+			completed = true
 			break
 		}
 		var event sseEvent
@@ -541,13 +543,18 @@ func (c *client) readStream(ctx context.Context, resp *http.Response, out chan<-
 				}
 			}
 		case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
-			reasoningDeltas[key] = true
+			if event.Delta == "" {
+				break
+			}
+			reasoningParts[event.reasoningPartKey()] = true
 			reasoning.WriteString(event.Delta)
 			if !send(provider.Chunk{Type: provider.ChunkReasoning, Text: event.Delta}) {
 				return
 			}
 		case "response.reasoning_text.done", "response.reasoning_summary_text.done":
-			if event.Text != "" && !reasoningDeltas[key] {
+			part := event.reasoningPartKey()
+			if event.Text != "" && !reasoningParts[part] {
+				reasoningParts[part] = true
 				reasoning.WriteString(event.Text)
 				if !send(provider.Chunk{Type: provider.ChunkReasoning, Text: event.Text}) {
 					return
@@ -634,6 +641,7 @@ func (c *client) readStream(ctx context.Context, resp *http.Response, out chan<-
 			}
 		case "response.completed", "response.incomplete", "response.failed":
 			terminal = true
+			completed = event.Type == "response.completed"
 			completedResponseID = terminalResponseID(event)
 			var ok bool
 			failed, ok = c.finishResponse(ctx, out, event, calls, callForItem)
@@ -670,6 +678,7 @@ func (c *client) readStream(ctx context.Context, resp *http.Response, out chan<-
 		_ = send(provider.Chunk{Type: provider.ChunkError, Err: provider.StreamInterrupt(io.ErrUnexpectedEOF, provider.StreamInterruptPrematureEOF)})
 		return
 	}
+	reasoningSnapshots.finish(completed)
 	if !reasoningSnapshots.emit(ctx, out) {
 		return
 	}
@@ -759,6 +768,7 @@ type sseEvent struct {
 	Arguments    string       `json:"arguments"`
 	ItemID       string       `json:"item_id"`
 	ContentIndex int          `json:"content_index"`
+	SummaryIndex *int         `json:"summary_index"`
 	Item         *sseItem     `json:"item"`
 	Response     *sseResponse `json:"response"`
 }
